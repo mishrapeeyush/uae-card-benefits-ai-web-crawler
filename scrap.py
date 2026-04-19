@@ -188,17 +188,64 @@ and a list of candidate URLs (with their anchor text), decide which ones are
 worth visiting to satisfy the query.
 
 Return ONLY a JSON array of URLs to KEEP. No explanation, no code fences.
-Be inclusive: if unsure, keep the URL. Only reject URLs that are clearly
-irrelevant (legal pages, careers, about-us, help articles, etc.).
 
-Example:
+DEFAULT BEHAVIOR: KEEP.
+The cost of visiting a page is tiny; the cost of missing a real offer is high.
+Only reject when you have STRONG evidence the page cannot contain relevant
+information. When in doubt, always keep.
+
+KEEP the URL if ANY of these are true:
+- Anchor text or URL path contains deal/offer/promo/discount/cashback/reward/
+  voucher/coupon/benefit/perk/bonus/partner/lounge/dining/wellness/travel.
+- Anchor text looks like a merchant, brand, venue, restaurant, hotel, airline,
+  retailer, or partner name — EVEN WITH NO OFFER KEYWORD. Example: "The Daily
+  Al Marjan Island", "Jumeirah Hotels", "Careem", "Emirates". These are almost
+  always detail pages for an individual benefit.
+- Anchor text is a category tile like "Dine", "Travel", "Shop", "Relax",
+  "Lifestyle", "Fitness", "Entertainment" — these lead to offer listings.
+- The URL contains /partner, /merchant, /venue, /category, /card, /product, a
+  slug like /the-daily-al-marjan-island, or a numeric ID.
+- Anchor text is short/empty but the URL path looks like a detail page
+  (multiple slug segments, not just /help or /about).
+- You are simply unsure.
+
+REJECT ONLY if the URL clearly leads to:
+- Legal/compliance (privacy, terms, cookies, disclaimer, regulatory)
+- Company info (about-us, our-story, leadership, investor, csr)
+- Careers/jobs/hiring
+- Press/news/blog/media-center (unless the query is about news)
+- Help center, support, faq, contact-us, customer service, complaints
+- Auth pages (login, signup, register, logout, forgot-password)
+- Sitemap, rss/feed, language/region switchers
+- Social media profiles (facebook.com, instagram.com, twitter.com, etc.)
+- App store links (apps.apple.com, play.google.com)
+
+Examples:
+
 Query: "find credit card deals and offers"
 Input: [
-  {"url": "https://site.com/deals/amazon", "text": "Amazon - 10% off"},
-  {"url": "https://site.com/careers", "text": "Jobs"},
-  {"url": "https://site.com/deals/hotels", "text": "Hotel Discounts"}
+  {"url": "https://site.com/deals/amazon",           "text": "Amazon - 10% off"},
+  {"url": "https://site.com/careers",                "text": "Jobs"},
+  {"url": "https://site.com/partners/jumeirah",      "text": "Jumeirah Hotels"},
+  {"url": "https://site.com/dine/the-daily-marjan",  "text": "The Daily Al Marjan Island"},
+  {"url": "https://site.com/category/travel",        "text": "Travel"},
+  {"url": "https://site.com/about-us",               "text": "About Us"},
+  {"url": "https://site.com/offers/vegetarian-room", "text": "Vegetarian Room by Address"},
+  {"url": "https://site.com/privacy",                "text": "Privacy Policy"},
+  {"url": "https://site.com/card/platinum",          "text": "Platinum Card"}
 ]
-Output: ["https://site.com/deals/amazon", "https://site.com/deals/hotels"]"""
+Output: [
+  "https://site.com/deals/amazon",
+  "https://site.com/partners/jumeirah",
+  "https://site.com/dine/the-daily-marjan",
+  "https://site.com/category/travel",
+  "https://site.com/offers/vegetarian-room",
+  "https://site.com/card/platinum"
+]
+
+Notice: bare venue names ("The Daily Al Marjan Island", "Vegetarian Room by
+Address"), category tiles ("Travel"), and product pages ("Platinum Card") are
+ALL kept even without explicit offer keywords."""
 
 async def llm_filter_urls(query, url_items, log_fn):
     """Batch-route URLs through the router model."""
