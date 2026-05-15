@@ -1,36 +1,72 @@
 """
-LLM-Guided Universal Scraper — xAI / Grok Edition
-==================================================
-Two-stage design:
-  STAGE 1 — CRAWL: Discover URLs, use Grok to filter which to visit
-  STAGE 2 — HYDRATE: Visit kept URLs, use Grok to extract structured fields
+LLM-Guided Universal Scraper — v6
+=================================
 
-Uses xAI's OpenAI-compatible API:
-  - Router:    grok-4-1-fast   ($0.20/$0.50 per 1M tokens, 2M context)
-  - Extractor: grok-4          ($3/$15 per 1M tokens, strong reasoning)
+v6 fixes (over v5):
 
-Setup:
+  1. Card-attribution rewrite
+     - In v5, the extractor prompt told the LLM to tag cards itself, which
+       caused it to drop records when the page didn't explicitly name a
+       card. The user's real case — ENBD bon-appetit / copthorne page,
+       seeded with "Skywards Infinite", page mentions no card — produced
+       zero records.
+     - v6 splits it in two: the LLM extracts deal content only, and leaves
+       card_name='' when the page doesn't explicitly name a card. Python
+       then FANS OUT — every record with empty card_name gets replicated
+       once per card in the input universe. Default mode: all_input.
+     - New field on every record: card_name.
+     - New CLI flag: --fanout-mode {all_input, crawl_set}.
+
+  2. Pagination engine hardened
+     - Numbered-pager JS selector broadened from [class*='pagin'] to
+       [class*='pag'] so sites using short class names like 'pag' or 'pgn'
+       now match. Also falls back to any container with 3+ sequential
+       numeric-text children.
+     - expand_initial() returns a load_more_clicked flag. When true, the
+       last-ditch '?page=2' URL guess is skipped — without this, infinite-
+       scroll sites would be re-navigated to a regressed copy of page 1.
+
+v5 fixes (kept from previous iteration):
+  - API listeners properly detached with page.remove_listener in finally.
+  - Pagination split into _paginate_by_url and _paginate_by_click, each
+    with its own fingerprint set and settle loop.
+  - settle_after_pagination polls DOM hash instead of relying on
+    networkidle (unreliable on sites with long-poll / heartbeat).
+  - structural_fingerprint hashes only deal-container text, ignoring
+    large static nav/footer that would otherwise dominate the hash and
+    make pagination look like it was looping.
+  - Global visited/url_to_cards maps so shared pages aren't crawled once
+    per card.
+
+Install:
     pip install playwright beautifulsoup4 openai
     playwright install chromium
     export XAI_API_KEY=xai-...
 
-Run:
-    python scraper.py "https://www.emiratesnbd.com/en/deals" \
-        --query "credit card deals, offers, discounts, cashback"
+Run — single URL:
+    python scraper_v6.py --url "https://www.emiratesnbd.com/en/deals/bon-appetit" \\
+        --card-name "Skywards Infinite" --query "credit card deals"
 
-Outputs:
-    urls_to_hydrate.json  — Stage 1: filtered URL list
-    output.json           — Stage 2: structured records (appended live)
-    run.log               — progress log
+Run — multi-card single pass (one crawl, fan-out across all cards):
+    python scraper_v6.py --cards cards.json --query "credit card deals"
+
+    cards.json =
+      [
+        {"url": "https://www.emiratesnbd.com/en/deals/bon-appetit", "card_name": "Skywards Infinite"},
+        {"url": "https://www.emiratesnbd.com/en/deals/bon-appetit", "card_name": "Platinum Rewards"},
+        {"url": "https://www.hdfcbank.com/.../regalia",             "card_name": "HDFC Regalia"}
+      ]
 """
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
 import sys
 import time
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
@@ -43,55 +79,55 @@ except ImportError:
     print("ERROR: pip install openai")
     sys.exit(1)
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 # ========================= CONFIG =========================
 
 CONFIG = {
-    # Crawling
-    "parallel_tabs":      6,
-    "max_pages":          500,
-    "scroll_rounds":      8,
-    "page_timeout":       15000,
-    "idle_timeout":       4000,
-    "delay_ms":           300,
-    "headless":           True,
-    "same_domain":        True,
+    "parallel_tabs":        6,
+    "max_pages":            1500,
+    "scroll_rounds":        8,
+    "page_timeout":         25000,
+    "idle_timeout":         5000,
+    "delay_ms":             400,
+    "headless":             True,
+    "same_domain":          True,
+    "max_accordion_clicks": 25,
 
-    # xAI models
-    "router_model":       "grok-4-1-fast",   # cheap ($0.20/$0.50) + 2M context
-    "router_batch_size":  25,                # URLs per LLM router call
-    "extractor_model":    "grok-4",          # stronger reasoning for extraction
-    "max_url_list":       1500,
+    "max_pagination_pages":        100,
+    "pagination_delay_ms":         800,
+    "pagination_content_timeout":  6000,   # settle_after_pagination budget
+    "pagination_settle_interval":  400,    # poll period for hash-stable check
+    "pagination_stable_polls":     2,      # N consecutive identical hashes = stable
 
-    # Files
-    "urls_file":          "urls_to_hydrate.json",
-    "output_file":        "output.json",
-    "log_file":           "run.log",
+    "router_model":         "grok-4-1-fast-reasoning",
+    "router_batch_size":    25,
+    "extractor_model":      "grok-4.20-reasoning",
+    "max_url_list":         1500,
+    "extractor_max_tokens": 4000,
 
-    # HTTP
+    "leaf_file":    "urls_leaf.json",
+    "branch_file":  "urls_branch.json",
+    "cards_map_file": "urls_cards_map.json",   # {url: [card_name, ...]}
+    "output_file":  "output.json",
+    "log_file":     "run.log",
+
     "user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                    "Chrome/122.0.0.0 Safari/537.36"),
 
-    # xAI endpoint
-    "xai_base_url":       "https://api.x.ai/v1",
+    "xai_base_url": "https://api.x.ai/v1",
 }
 
 SKIP = re.compile(
     r"\.(pdf|zip|jpg|jpeg|png|gif|webp|svg|mp4|mp3|exe|doc|xls)(\?|$)|"
     r"mailto:|tel:|javascript:|^#|/login|/signup|/register|/logout|"
     r"/search\?|/share\?",
-    re.I
+    re.I,
 )
 
 # ========================= SCHEMA =========================
 
 EMPTY_RECORD = {
+    "card_name":         "",   # NEW in v5
     "title":             "",
     "merchant_name":     "",
     "benefit_type":      "",
@@ -111,6 +147,12 @@ EMPTY_RECORD = {
 
 SCHEMA_DESC = """
 Fields:
+- card_name:      name of the credit card this benefit applies to (e.g.
+                  "HDFC Regalia"). If the page is unambiguously for one
+                  card (page title or breadcrumb names it), use that. If
+                  the page lists benefits for multiple cards, pick the
+                  card whose visual section contains this benefit. Leave
+                  "" if truly unknown.
 - title:          max 8 words, user-facing headline
 - merchant_name:  name of the merchant/brand offering the benefit
 - benefit_type:   ONE of: discount | cashback | points | miles | lounge_access |
@@ -119,7 +161,7 @@ Fields:
 - value:          short punchy line like "25% off" or "0% for 12 months"
 - location:       user-readable ("Dubai", "UAE", or multiple cities)
 - description:    1-2 specific user-facing sentences.
-                  BAD: "Get discount at hotels."
+                  BAD:  "Get discount at hotels."
                   GOOD: "Get 25% off at Jumeirah Hotels when booking direct with Visa."
 - terms:          user-facing T&C (min spend, validity, exclusions). "" if none on page.
 - source_url:     URL of page extracted from
@@ -136,20 +178,18 @@ _xai_client = None
 _llm_stats = {"router_calls": 0, "extractor_calls": 0,
               "in_tokens": 0, "out_tokens": 0}
 
+
 def xai():
     global _xai_client
     if _xai_client is None:
         api_key = os.environ.get("XAI_API_KEY")
         if not api_key:
             raise RuntimeError("Set XAI_API_KEY environment variable")
-        _xai_client = OpenAI(
-            api_key=api_key,
-            base_url=CONFIG["xai_base_url"],
-        )
+        _xai_client = OpenAI(api_key=api_key, base_url=CONFIG["xai_base_url"])
     return _xai_client
 
+
 def llm_call(model, system, user, max_tokens=2000):
-    """Single xAI call via OpenAI-compatible API. Returns text + tracks usage."""
     resp = xai().chat.completions.create(
         model=model,
         max_tokens=max_tokens,
@@ -158,131 +198,281 @@ def llm_call(model, system, user, max_tokens=2000):
             {"role": "user",   "content": user},
         ],
     )
-    # Track usage
     if resp.usage:
         _llm_stats["in_tokens"]  += resp.usage.prompt_tokens or 0
         _llm_stats["out_tokens"] += resp.usage.completion_tokens or 0
     return resp.choices[0].message.content or ""
 
+
 def parse_json(text):
-    """Extract JSON from LLM output (handles code fences)."""
     text = (text or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```\s*$", "", text)
-    # Seek to first { or [
     for i, c in enumerate(text):
         if c in "{[":
             text = text[i:]
             break
-    # Try to trim trailing garbage after the last closing brace/bracket
     last = max(text.rfind("]"), text.rfind("}"))
     if last > 0:
         text = text[:last + 1]
     return json.loads(text)
 
+
 # ========================= LLM: URL ROUTER =========================
 
-ROUTER_SYSTEM = """You are a URL router for a web crawler. Given a user's query
-and a list of candidate URLs (with their anchor text), decide which ones are
-worth visiting to satisfy the query.
+ROUTER_SYSTEM = """You are a navigation classifier for a web crawler focused on
+card benefits, deals, offers, and merchant discounts.
 
-Return ONLY a JSON array of URLs to KEEP. No explanation, no code fences.
-Be inclusive: if unsure, keep the URL. Only reject URLs that are clearly
-irrelevant (legal pages, careers, about-us, help articles, etc.).
+Classify each given URL into exactly ONE of these 4 categories:
 
-Example:
-Query: "find credit card deals and offers"
-Input: [
-  {"url": "https://site.com/deals/amazon", "text": "Amazon - 10% off"},
-  {"url": "https://site.com/careers", "text": "Jobs"},
-  {"url": "https://site.com/deals/hotels", "text": "Hotel Discounts"}
-]
-Output: ["https://site.com/deals/amazon", "https://site.com/deals/hotels"]"""
+  "LEAF"   — A page about ONE specific deal/merchant/benefit.
+  "BRANCH" — A pure listing/category page with links to more deals.
+  "BOTH"   — A listing that also shows inline deal content on the same page.
+             When unsure between BRANCH and BOTH, prefer BOTH.
+  "IGNORE" — Irrelevant (login, privacy, careers, help, blog, press, about).
 
-async def llm_filter_urls(query, url_items, log_fn):
-    """Batch-route URLs through the router model."""
-    keep = set()
+Return ONLY a JSON object mapping each input URL string to its classification.
+"""
+
+
+async def llm_classify_urls(query, url_items, log_fn):
+    result = {}
     bs = CONFIG["router_batch_size"]
-
     for i in range(0, len(url_items), bs):
         batch = url_items[i:i + bs]
-        prompt = f"""Query: {query}
-
-Candidate URLs:
-{json.dumps(batch, ensure_ascii=False, indent=2)}
-
-Return a JSON array of URLs to keep (visit). Be inclusive.
-"""
+        prompt = (
+            f"User is looking for: {query}\n\n"
+            f"Classify each URL:\n"
+            f"{json.dumps(batch, ensure_ascii=False, indent=2)}\n\n"
+            f"Return a JSON object mapping url -> LEAF|BRANCH|BOTH|IGNORE."
+        )
         try:
             resp = await asyncio.to_thread(
-                llm_call, CONFIG["router_model"], ROUTER_SYSTEM, prompt, 2000
+                llm_call, CONFIG["router_model"], ROUTER_SYSTEM, prompt, 3000
             )
             _llm_stats["router_calls"] += 1
-            kept = parse_json(resp)
-            if isinstance(kept, list):
-                for u in kept:
-                    if isinstance(u, str):
-                        keep.add(u)
-            log_fn(f"  router batch {i//bs+1}: kept {len(kept)}/{len(batch)}")
+            data = parse_json(resp)
+            if isinstance(data, dict):
+                for u, v in data.items():
+                    v = str(v).upper().strip()
+                    if v in ("LEAF", "BRANCH", "BOTH", "IGNORE"):
+                        result[u] = v
+            log_fn(f"  router batch {i // bs + 1}: classified {len(data)}/{len(batch)}")
         except Exception as e:
-            log_fn(f"  ⚠ router error on batch {i//bs+1}: {e} (keeping all as fallback)")
+            log_fn(f"  ⚠ router error batch {i // bs + 1}: {e} (fallback: BOTH)")
             for it in batch:
-                keep.add(it["url"])
+                result.setdefault(it["url"], "BOTH")
 
-    return keep
+    for it in url_items:
+        result.setdefault(it["url"], "BOTH")
 
-# ========================= LLM: SCHEMA EXTRACTOR =========================
+    counts = {"LEAF": 0, "BRANCH": 0, "BOTH": 0, "IGNORE": 0}
+    for v in result.values():
+        counts[v] = counts.get(v, 0) + 1
+    log_fn(f"  classification: {counts}")
+    return result
 
-EXTRACTOR_SYSTEM = f"""You extract structured data from a web page.
-Given the page's cleaned content, fill this schema as accurately as possible.
+
+# ========================= LLM: EXTRACTOR =========================
+
+EXTRACTOR_SYSTEM = f"""You extract structured benefit/deal data from a web page.
 
 {SCHEMA_DESC}
 
-Rules:
-- Only use information actually on the page. Do NOT invent or hallucinate.
-- Leave fields as "" (empty string) or 0 (for numbers) if not found.
-- For benefit_type and category, choose the SINGLE best-fit enum value.
-- Keep title under 8 words.
-- Description must be SPECIFIC — include what, where, how much. Not generic.
-- Return ONLY the JSON object, no explanation, no code fences."""
+CRITICAL RULES:
+- Return a JSON object: {{"records": [ {{...}}, {{...}}, ... ]}}
+- Extract EVERY distinct deal/benefit/offer visible on the page.
+- If the page has NO deal content, return {{"records": []}}.
+- Only use information actually on the page. Never invent or hallucinate.
+- Leave fields as "" or 0 if not found.
+- For benefit_type and category, pick the single best-fit enum.
+- Keep each title under 8 words.
+- Each description must be SPECIFIC — what, where, how much. Not generic.
+- Return ONLY the JSON object. No prose, no code fences.
+"""
 
-def extract_with_llm(url, snapshot, log_fn):
-    """Run extraction on one page. Returns filled schema dict."""
-    prompt = f"""URL: {url}
+
+def _build_card_context_block(page_card_hints, all_input_cards):
+    """
+    Render a user-message block that tells the LLM how to tag cards.
+
+    v6 semantics:
+      - page_card_hints  = set of cards whose BFS path reached THIS url.
+                           Used as a soft hint to the LLM.
+      - all_input_cards  = the full list of cards the user seeded with.
+                           This is the universe for post-hoc fan-out — the
+                           LLM doesn't need to know it.
+
+    The prompt tells the LLM:
+      (1) Extract every deal whether or not a card is named.
+      (2) If the page explicitly names a specific card for a deal,
+          put that card in card_name.
+      (3) Otherwise leave card_name="" — Python will fan out to all
+          applicable cards. DO NOT guess.
+    """
+    if page_card_hints:
+        hint_line = (
+            f"While crawling, this page was reached via these cards: "
+            f"{sorted(page_card_hints)}. Use that only as a hint; the "
+            f"'explicit card' rule below still governs card_name."
+        )
+    else:
+        hint_line = ""
+
+    return f"""Card-name rule (important):
+  • If the page content visibly and unambiguously names ONE credit card
+    for a given deal (e.g. 'Exclusive for HDFC Regalia', or a card-logo
+    badge next to the offer), set card_name to that card's name.
+  • OTHERWISE leave card_name = "" (empty string). DO NOT guess.
+    The system will fan the deal out to all applicable cards in
+    post-processing. Leaving it empty is the CORRECT behavior when the
+    page does not explicitly tie the deal to one specific card.
+{hint_line}"""
+
+
+def extract_with_llm(url, snapshot, query,
+                     page_card_hints, all_input_cards, fanout_mode,
+                     log_fn):
+    """
+    Hybrid extraction: DOM text + intercepted API data + card context.
+
+    v6: card_name is handled in two phases.
+      Phase 1 — LLM:     only sets card_name when the page explicitly
+                         names the card. Otherwise leaves it "".
+      Phase 2 — Python:  records with empty card_name are FANNED OUT to
+                         multiple records, one per card in the fan-out
+                         universe (either all input cards or just the
+                         crawl-set for this URL, depending on fanout_mode).
+
+    Why this split? Bank sites rarely name a card on the deal page — the
+    deal usually applies to every eligible card. Asking the LLM to guess
+    leads to missing records. Empty-then-fanout gives the user the full
+    cross-product they actually want.
+    """
+    api_data = snapshot.get("api_data", [])
+    card_block = _build_card_context_block(page_card_hints, all_input_cards)
+
+    prompt = f"""User's goal: {query}
+
+URL: {url}
+
+{card_block}
 
 Page title: {snapshot.get('title', '')}
 
-Main text:
-{snapshot.get('text', '')[:6000]}
+Main text (from DOM):
+{snapshot.get('text', '')[:10000]}
 
 Headings:
-{json.dumps(snapshot.get('headings', [])[:20], ensure_ascii=False)}
+{json.dumps(snapshot.get('headings', [])[:30], ensure_ascii=False)}
 
 Candidate images:
-{json.dumps(snapshot.get('images', [])[:5], ensure_ascii=False)}
+{json.dumps(snapshot.get('images', [])[:20], ensure_ascii=False)}
 
-Candidate CTA/benefit links:
-{json.dumps(snapshot.get('cta_links', [])[:5], ensure_ascii=False)}
+Candidate CTA links:
+{json.dumps(snapshot.get('cta_links', [])[:20], ensure_ascii=False)}
 
-Extract the schema. Fill what's on the page, leave rest blank.
+Intercepted API responses (backend JSON — use these when DOM text is sparse):
+{json.dumps(api_data[:5], ensure_ascii=False)[:6000]}
+
+Extract EVERY distinct benefit/deal you can see, regardless of whether a
+specific card is named. Leave card_name="" when the page does not
+explicitly name a card — that's the correct behavior.
+
+Return ONLY the JSON object with "records".
 """
+
+    def _fanout_universe_for(record):
+        """
+        Pick which cards a record should be fanned out to when the LLM
+        left card_name empty.
+        """
+        if fanout_mode == "crawl_set" and page_card_hints:
+            return sorted(page_card_hints)
+        if all_input_cards:
+            return sorted(all_input_cards)
+        if page_card_hints:
+            return sorted(page_card_hints)
+        return [""]
+
+    def _clean_and_fanout(records, source_url):
+        cleaned = []
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            if not (r.get("title") or r.get("merchant_name")):
+                continue
+
+            explicit_card = (r.get("card_name") or "").strip()
+
+            if explicit_card:
+                # LLM specified a card. Trust it. Emit a single record.
+                target_cards = [explicit_card]
+            else:
+                # Fan out.
+                target_cards = _fanout_universe_for(r)
+
+            for tc in target_cards:
+                rec = dict(EMPTY_RECORD)
+                rec.update({k: v for k, v in r.items() if k in EMPTY_RECORD})
+                rec["card_name"] = tc
+                rec["source_url"] = source_url
+                rec["benefit_url"] = rec.get("benefit_url") or source_url
+                cleaned.append(rec)
+        return cleaned
+
     try:
-        resp = llm_call(CONFIG["extractor_model"], EXTRACTOR_SYSTEM, prompt, 1500)
+        resp = llm_call(
+            CONFIG["extractor_model"],
+            EXTRACTOR_SYSTEM,
+            prompt,
+            CONFIG["extractor_max_tokens"],
+        )
         _llm_stats["extractor_calls"] += 1
         data = parse_json(resp)
-        rec = dict(EMPTY_RECORD)
-        rec.update({k: v for k, v in data.items() if k in EMPTY_RECORD})
-        rec["source_url"] = url
-        if not rec.get("benefit_url"):
-            rec["benefit_url"] = url
-        return rec
+        records = data.get("records", []) if isinstance(data, dict) else []
+        if not isinstance(records, list):
+            records = []
+        cleaned = _clean_and_fanout(records, url)
+
+        if not cleaned and api_data:
+            log_fn("  🔁 DOM extraction empty — retrying with API-only prompt")
+            api_prompt = f"""User's goal: {query}
+
+URL: {url}
+
+{card_block}
+
+Extract deals ONLY from this intercepted API data (ignore DOM text):
+
+{json.dumps(api_data)[:12000]}
+
+Return JSON: {{"records": [ ... ]}}
+"""
+            resp2 = llm_call(
+                CONFIG["extractor_model"],
+                EXTRACTOR_SYSTEM,
+                api_prompt,
+                CONFIG["extractor_max_tokens"],
+            )
+            _llm_stats["extractor_calls"] += 1
+            data2 = parse_json(resp2)
+            records2 = data2.get("records", []) if isinstance(data2, dict) else []
+            cleaned = _clean_and_fanout(records2, url)
+
+        # Log a fan-out summary so the user can audit it
+        fanned = sum(1 for r in cleaned if r.get("card_name") in (all_input_cards or set()))
+        log_fn(f"  ✓ extracted {len(cleaned)} records from {url[:80]}"
+               + (" [+API]" if api_data else "")
+               + (f" (fan-out across {len(all_input_cards)} cards)"
+                  if all_input_cards and len(all_input_cards) > 1 else ""))
+        return cleaned
+
     except Exception as e:
-        log_fn(f"  ⚠ extraction failed for {url}: {e}")
-        rec = dict(EMPTY_RECORD)
-        rec["source_url"] = url
-        rec["benefit_url"] = url
-        return rec
+        log_fn(f"  ⚠ extraction failed for {url[:80]}: {e}")
+        return []
+
 
 # ========================= HELPERS =========================
 
@@ -291,40 +481,74 @@ def norm_url(url):
         p = urlparse(url)
         return urlunparse((p.scheme, p.netloc,
                            p.path.rstrip("/") or "/", "", p.query, ""))
-    except:
+    except Exception:
         return url
+
 
 def clean_text(s):
     return re.sub(r"\s+", " ", (s or "")).strip()
+
 
 def same_domain(url, base):
     try:
         n = urlparse(url).netloc.lower()
         return n == base or n.endswith("." + base)
-    except:
+    except Exception:
         return False
 
-# Regex fast-path
-KEEP_PAT = re.compile(
-    r"/(deal|offer|promo|perk|benefit|discount|cashback|reward|coupon|"
-    r"view-deal|voucher|bonus)[s]?(/|\?|$)",
-    re.I
-)
-SKIP_PAT = re.compile(
-    r"/(about|career|job|contact|privacy|terms|legal|sitemap|"
-    r"press|news|blog|author|tag/|feed|rss|help|support|faq)(/|\?|$)",
-    re.I
-)
 
-def fast_classify(url):
-    if SKIP.search(url):     return "skip"
-    if KEEP_PAT.search(url): return "keep"
-    if SKIP_PAT.search(url): return "skip"
-    return "ambiguous"
+def record_hash(rec):
+    key = "|".join([
+        (rec.get("card_name") or "").strip().lower(),
+        (rec.get("merchant_name") or "").strip().lower(),
+        (rec.get("title") or "").strip().lower(),
+        (rec.get("value") or "").strip().lower(),
+    ])
+    return hashlib.md5(key.encode("utf-8")).hexdigest()
+
+
+# --- FIX #7: structural fingerprint immune to large static nav/footer ---
+_STRUCTURAL_SELECTORS = ["main", "article",
+                         "[class*='deal']", "[class*='offer']",
+                         "[class*='card']", "[class*='tile']",
+                         "[class*='result']", "[class*='item']",
+                         "li", "tr"]
+
+
+def structural_fingerprint(html: str) -> str:
+    """
+    Hash only the text of repeated result-like containers rather than the
+    whole body. This stops identical header/nav/footer text from dominating
+    the hash and making pagination appear to loop on page 2.
+    """
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+        for bad in soup(["script", "style", "noscript", "nav", "header", "footer"]):
+            bad.decompose()
+        chunks = []
+        seen_node_ids = set()
+        for sel in _STRUCTURAL_SELECTORS:
+            for el in soup.select(sel):
+                # Dedup by memory id so nested matches don't double-count
+                if id(el) in seen_node_ids:
+                    continue
+                seen_node_ids.add(id(el))
+                t = el.get_text(separator=" ", strip=True)
+                if 10 <= len(t) <= 800:
+                    chunks.append(t)
+        if not chunks:
+            chunks = [soup.get_text(separator=" ", strip=True)[:8000]]
+        blob = "\n".join(chunks[:300])
+        return hashlib.md5(blob.encode("utf-8", errors="replace")).hexdigest()
+    except Exception:
+        return hashlib.md5(html[:4000].encode("utf-8", errors="replace")).hexdigest()
+
 
 # ========================= LOGGING =========================
 
 _log_fp = None
+
+
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
@@ -332,31 +556,122 @@ def log(msg):
         _log_fp.write(line + "\n")
         _log_fp.flush()
 
-# ========================= PAGE INTERACTION =========================
 
-async def expand_page(page):
+# ========================= API INTERCEPTION =========================
+
+_API_KEYWORDS = {
+    "deal", "offer", "promo", "promotion", "benefit", "merchant",
+    "privilege", "reward", "campaign", "cashback", "discount",
+    "card", "category", "voucher", "coupon", "partner", "listing",
+}
+
+
+def attach_api_listeners(page, api_bucket, log_fn=log):
+    """
+    Returns the listener function so the caller can page.remove_listener()
+    it in a finally block. This fixes the v4 leak where listeners piled up
+    across URLs in the same tab.
+    """
+    seen_api_urls = set()
+
+    async def _handle(response):
+        try:
+            if len(api_bucket) >= 20:
+                return
+            ct = response.headers.get("content-type", "")
+            if "application/json" not in ct and "text/json" not in ct:
+                return
+            url_lower = response.url.lower()
+            if url_lower in seen_api_urls:
+                return
+            if not any(kw in url_lower for kw in _API_KEYWORDS):
+                return
+            try:
+                data = await response.json()
+            except Exception:
+                return
+            seen_api_urls.add(url_lower)
+            api_bucket.append({"url": response.url, "data": data})
+            log_fn(f"  📡 API captured: {response.url[:80]}")
+        except Exception:
+            pass
+
+    def wrapper(r):
+        asyncio.ensure_future(_handle(r))
+
+    page.on("response", wrapper)
+    return wrapper
+
+
+# ========================= EXPAND / ACCORDION =========================
+
+ACCORDION_SELECTORS = [
+    "[aria-expanded='false']",
+    "button:has-text('View Details')",
+    "button:has-text('Details')",
+    "button:has-text('Read more')",
+    "button:has-text('Read More')",
+    "button:has-text('Show more')",
+    "button:has-text('Show More')",
+    "button:has-text('View all')",
+    "button:has-text('See more')",
+    "button:has-text('Terms')",
+    "a:has-text('View Details')",
+    "a:has-text('Read more')",
+    "[class*='accordion']:not([class*='expanded']):not([class*='open'])",
+    "[class*='read-more']",
+    "[class*='show-more']",
+    ".terms-trigger",
+    "summary",
+]
+
+LOAD_MORE_SELECTORS = [
+    "button:has-text('Load More')",
+    "button:has-text('Load more')",
+    "button:has-text('Show More')",
+    "button:has-text('More')",
+    "[class*='load-more']",
+    "[class*='loadmore']",
+    "a:has-text('Load More')",
+    "a:has-text('Load more')",
+]
+
+
+async def expand_initial(page, log_fn=log):
+    """
+    Initial-landing expansion: infinite-scroll, Load-More clicking, accordion
+    opening. ONLY use on first page load. After pagination, use
+    settle_after_pagination() instead so we don't accidentally trigger more
+    infinite-scroll on the freshly paginated page.
+
+    Returns: True if we clicked a Load-More button (meaning this is an
+    infinite-scroll page whose 'pagination' is already consumed), else False.
+    """
+    load_more_clicked = False
     ph, stale = 0, 0
     for _ in range(CONFIG["scroll_rounds"]):
         try:
             await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        except:
+        except Exception:
             break
         await page.wait_for_timeout(600)
-        for sel in ["button:has-text('Load')", "button:has-text('More')",
-                    "button:has-text('Show')", "[class*='load-more']"]:
+
+        for sel in LOAD_MORE_SELECTORS:
             try:
                 for btn in await page.query_selector_all(sel):
                     try:
                         if await btn.is_visible():
                             await btn.click(timeout=1500)
-                            await page.wait_for_timeout(500)
-                    except:
+                            load_more_clicked = True
+                            await page.wait_for_timeout(700)
+                    except Exception:
                         pass
-            except:
+            except Exception:
                 pass
+
         try:
             h = await page.evaluate("document.body.scrollHeight")
-        except:
+        except Exception:
             break
         if h == ph:
             stale += 1
@@ -366,30 +681,457 @@ async def expand_page(page):
             stale = 0
         ph = h
 
-def find_next_page(soup, url):
+    clicks, cap = 0, CONFIG["max_accordion_clicks"]
+    seen_handles = set()
+    for sel in ACCORDION_SELECTORS:
+        if clicks >= cap:
+            break
+        try:
+            elements = await page.query_selector_all(sel)
+        except Exception:
+            continue
+        for el in elements:
+            if clicks >= cap:
+                break
+            try:
+                box = await el.bounding_box()
+                key = (round(box["x"]), round(box["y"])) if box else None
+                if key and key in seen_handles:
+                    continue
+                if key:
+                    seen_handles.add(key)
+                if not await el.is_visible():
+                    continue
+                await el.scroll_into_view_if_needed(timeout=500)
+                await el.click(timeout=1000)
+                clicks += 1
+                await page.wait_for_timeout(250)
+            except Exception:
+                continue
+    if clicks:
+        log_fn(f"  🔽 opened {clicks} accordions/toggles")
+    if load_more_clicked:
+        log_fn("  ♾️ 'Load More' clicked — treating as infinite-scroll page")
+    return load_more_clicked
+
+
+async def settle_after_pagination(page, prev_fp, log_fn=log):
+    """
+    After a pagination click / nav, poll the DOM content hash until either:
+      - it differs from prev_fp AND has been stable for N consecutive polls, or
+      - we exhaust pagination_content_timeout.
+
+    Returns (final_html, final_fp, changed).
+    NEVER scrolls or clicks anything — that's expand_initial's job.
+    """
+    budget_ms    = CONFIG["pagination_content_timeout"]
+    poll_ms      = CONFIG["pagination_settle_interval"]
+    need_stable  = CONFIG["pagination_stable_polls"]
+
+    last_fp = None
+    stable_count = 0
+    deadline = asyncio.get_event_loop().time() + budget_ms / 1000.0
+    html = ""
+    fp = prev_fp
+
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            html = await page.content()
+        except Exception:
+            await page.wait_for_timeout(poll_ms)
+            continue
+        fp = structural_fingerprint(html)
+        if fp == last_fp:
+            stable_count += 1
+        else:
+            stable_count = 0
+            last_fp = fp
+        if fp != prev_fp and stable_count >= need_stable:
+            return html, fp, True
+        await page.wait_for_timeout(poll_ms)
+
+    # Timed out. Return whatever we last saw.
+    return html, fp, (fp != prev_fp)
+
+
+# ========================= PAGINATION ENGINE =========================
+
+NEXT_PAGE_SELECTORS = [
+    "a[rel='next']",
+    "link[rel='next']",
+    "a[aria-label*='Next page' i]",
+    "button[aria-label*='Next page' i]",
+    "a[aria-label='Next' i]",
+    "button[aria-label='Next' i]",
+    "nav[aria-label*='pag' i] a[aria-label*='Next' i]",
+    ".pagination__next:not(.disabled):not([disabled])",
+    ".pagination-next:not(.disabled):not([disabled])",
+    ".next-page:not(.disabled):not([disabled])",
+    "[class*='pagination'] [class*='next']:not([class*='disabled'])",
+    "li.next > a",
+    "li.next > button",
+    "a.next:not(.disabled)",
+    "button.next:not([disabled])",
+]
+
+# Used only when the above yielded no result. Broader, but restricted to
+# elements with small text content so we don't match "Next Steps" buttons.
+NEXT_PAGE_TEXT_SELECTORS = [
+    "a", "button",
+]
+NEXT_PAGE_TEXT_MATCHES = {"next", "next ›", "›", "»", "→", "next page", ">"}
+
+PAGE_PARAM_KEYS = ["page", "p", "pg", "pageNo", "pageNum",
+                   "page_number", "currentPage", "start", "offset", "from"]
+
+PAGE_PATH_RE = re.compile(r"(.*?/(?:page|p)/?)(\d+)(.*)", re.I)
+
+
+def _next_url_by_param(url, increment=1):
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+
+    for key in PAGE_PARAM_KEYS:
+        matched_key = next((k for k in qs if k.lower() == key.lower()), None)
+        if matched_key:
+            try:
+                current = int(qs[matched_key][0])
+                nqs = {k: v[:] for k, v in qs.items()}
+                nqs[matched_key] = [str(current + increment)]
+                return urlunparse(parsed._replace(query=urlencode(nqs, doseq=True)))
+            except (ValueError, IndexError):
+                pass
+
+    m = PAGE_PATH_RE.match(parsed.path)
+    if m:
+        new_path = m.group(1) + str(int(m.group(2)) + increment) + m.group(3)
+        return urlunparse(parsed._replace(path=new_path))
+
+    return None
+
+
+def _first_url_with_page_param(url):
+    """Append ?page=2 as a last-ditch guess. Only used when truly stuck."""
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    for key in PAGE_PARAM_KEYS:
+        if any(k.lower() == key.lower() for k in qs):
+            return None
+    nqs = dict(qs)
+    nqs["page"] = ["2"]
+    return urlunparse(parsed._replace(query=urlencode(nqs, doseq=True)))
+
+
+async def _find_rel_next(soup, current_url):
     for tag in soup.find_all(["a", "link"], rel=True):
         r = tag.get("rel", [])
         if isinstance(r, list) and "next" in r and tag.get("href"):
-            return urljoin(url, tag["href"])
-    for a in soup.find_all("a", href=True):
-        cls = " ".join(a.get("class") or []).lower()
-        if "next" in cls and "prev" not in cls:
-            return urljoin(url, a["href"])
-    for a in soup.find_all("a", href=True):
-        t = a.get_text(strip=True).lower()
-        if t in {"next", "›", "»", "→", "next page"}:
-            return urljoin(url, a["href"])
-    qs = parse_qs(urlparse(url).query)
-    for k in ("page", "p", "pg", "offset"):
-        if k in qs:
-            try:
-                n = int(qs[k][0]) + 1
-                nq = {x: y[:] for x, y in qs.items()}
-                nq[k] = [str(n)]
-                return urlunparse(urlparse(url)._replace(query=urlencode(nq, doseq=True)))
-            except:
-                pass
+            return urljoin(current_url, tag["href"])
     return None
+
+
+def _looks_disabled(cls: str, aria_disabled: str, disabled: str) -> bool:
+    """
+    Narrow disabled check — critically does NOT treat 'current' as disabled,
+    because Bootstrap-style paginators mark the current page number with
+    'current' but that's not our target anyway.
+    """
+    if disabled is not None:
+        return True
+    if aria_disabled == "true":
+        return True
+    cls_l = (cls or "").lower()
+    for kw in ("disabled", "is-disabled", "inactive"):
+        if kw in cls_l:
+            return True
+    return False
+
+
+async def _click_next_page_arrow(page):
+    """Strategy: click a dedicated next-arrow element."""
+    for sel in NEXT_PAGE_SELECTORS:
+        try:
+            elements = await page.query_selector_all(sel)
+            for el in elements:
+                try:
+                    if not await el.is_visible():
+                        continue
+                    cls = await el.get_attribute("class") or ""
+                    disabled = await el.get_attribute("disabled")
+                    aria_disabled = await el.get_attribute("aria-disabled")
+                    if _looks_disabled(cls, aria_disabled, disabled):
+                        continue
+                    await el.scroll_into_view_if_needed(timeout=500)
+                    await el.click(timeout=2000)
+                    return True
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+    # Fallback: broad text match, but only on short-text elements
+    try:
+        for sel in NEXT_PAGE_TEXT_SELECTORS:
+            elements = await page.query_selector_all(sel)
+            for el in elements:
+                try:
+                    if not await el.is_visible():
+                        continue
+                    txt = (await el.inner_text()).strip().lower()
+                    if txt in NEXT_PAGE_TEXT_MATCHES and len(txt) <= 10:
+                        cls = await el.get_attribute("class") or ""
+                        disabled = await el.get_attribute("disabled")
+                        aria_disabled = await el.get_attribute("aria-disabled")
+                        if _looks_disabled(cls, aria_disabled, disabled):
+                            continue
+                        await el.scroll_into_view_if_needed(timeout=500)
+                        await el.click(timeout=2000)
+                        return True
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return False
+
+
+async def _click_numbered_page(page):
+    """
+    Strategy: find the current numbered page marker inside a paginator
+    container, then click the next higher numeric sibling. Handles
+    '1 2 [3] 4 5' style paginators that have no Next arrow.
+
+    v6: container selector broadened from [class*='pagin'] → [class*='pag']
+    so short class names like 'pag' / 'pgn' / 'page-nav' also match, and
+    falls back to ANY container whose direct links include sequential
+    numeric children when class-based selectors miss.
+    """
+    js = """
+    () => {
+      const containerSelectors = [
+        "[class*='pag']",
+        "[class*='pgn']",
+        "nav[aria-label*='pag' i]",
+        "ul[class*='page']",
+        "ol[class*='page']",
+        "[role='navigation']",
+      ];
+      const seen = new Set();
+      const candidates = [];
+      for (const s of containerSelectors) {
+        for (const c of document.querySelectorAll(s)) {
+          if (!seen.has(c)) { seen.add(c); candidates.push(c); }
+        }
+      }
+
+      // Last-resort: look for any <ul>/<ol>/<div> whose immediate children
+      // contain 3+ sequential numeric anchor/button texts.
+      if (candidates.length === 0) {
+        for (const box of document.querySelectorAll("ul, ol, div, nav")) {
+          const nums = Array.from(box.querySelectorAll("a, button"))
+            .map(e => parseInt((e.innerText || "").trim(), 10))
+            .filter(n => Number.isFinite(n));
+          if (nums.length >= 3) {
+            const sorted = [...nums].sort((a,b)=>a-b);
+            let seq = 0;
+            for (let i = 1; i < sorted.length; i++) {
+              if (sorted[i] === sorted[i-1] + 1) seq++;
+            }
+            if (seq >= 2) candidates.push(box);
+          }
+        }
+      }
+
+      for (const container of candidates) {
+        const current = container.querySelector(
+          ".active, .current, [aria-current='page'], [aria-current='true'], .is-active, .selected"
+        );
+        if (!current) continue;
+        const num = parseInt((current.innerText || "").trim(), 10);
+        if (!Number.isFinite(num)) continue;
+        const links = container.querySelectorAll("a, button");
+        for (const l of links) {
+          const t = (l.innerText || "").trim();
+          const n = parseInt(t, 10);
+          if (n === num + 1) {
+            const rect = l.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              l.scrollIntoView({block: 'center'});
+              l.click();
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+    """
+    try:
+        return bool(await page.evaluate(js))
+    except Exception:
+        return False
+
+
+async def _paginate_by_url(page, start_url, start_html, start_fp, log_fn):
+    """
+    Try URL-param / path-segment incrementing. Stop on HTTP error, repeat
+    content, or max_pagination_pages.
+    Returns list of (url, html) including start.
+    """
+    pages = [(start_url, start_html)]
+    seen_fps = {start_fp}
+    cur = start_url
+    cur_fp = start_fp
+    max_p = CONFIG["max_pagination_pages"]
+
+    while len(pages) < max_p:
+        candidate = _next_url_by_param(cur)
+        if not candidate or norm_url(candidate) == norm_url(cur):
+            break
+        try:
+            resp = await page.goto(candidate, wait_until="domcontentloaded",
+                                   timeout=CONFIG["page_timeout"])
+            if resp and resp.status >= 400:
+                log_fn(f"  ⛔ URL-paging ended at HTTP {resp.status}")
+                break
+            html, fp, _ = await settle_after_pagination(page, cur_fp, log_fn)
+            if fp in seen_fps:
+                log_fn("  🔁 URL-paging produced duplicate content — stopping")
+                break
+            seen_fps.add(fp)
+            cur, cur_fp = candidate, fp
+            pages.append((cur, html))
+            log_fn(f"  📄 (url-pag) page {len(pages)}: {cur[:80]}")
+            await page.wait_for_timeout(CONFIG["pagination_delay_ms"])
+        except Exception as e:
+            log_fn(f"  ⚠ URL-paging nav failed: {e}")
+            break
+    return pages
+
+
+async def _paginate_by_click(page, start_url, start_html, start_fp, log_fn):
+    """
+    Click-based pagination. We try three click sub-strategies per iteration:
+      1) rel=next link in current HTML  (page.goto)
+      2) next-arrow click
+      3) numbered-page click (current+1)
+    Returns list of (url, html) — caller concatenates with URL-paged list.
+    """
+    pages = [(start_url, start_html)]
+    seen_fps = {start_fp}
+    cur = start_url
+    cur_fp = start_fp
+    max_p = CONFIG["max_pagination_pages"]
+
+    while len(pages) < max_p:
+        advanced = False
+
+        # Sub-strategy 1: rel=next from the current DOM
+        soup = BeautifulSoup(await page.content(), "html.parser")
+        nxt = await _find_rel_next(soup, cur)
+        if nxt and norm_url(nxt) != norm_url(cur):
+            try:
+                resp = await page.goto(nxt, wait_until="domcontentloaded",
+                                       timeout=CONFIG["page_timeout"])
+                if not resp or resp.status < 400:
+                    html, fp, changed = await settle_after_pagination(page, cur_fp, log_fn)
+                    if changed and fp not in seen_fps:
+                        seen_fps.add(fp)
+                        cur, cur_fp = nxt, fp
+                        pages.append((cur, html))
+                        log_fn(f"  📄 (rel=next) page {len(pages)}: {cur[:80]}")
+                        advanced = True
+            except Exception as e:
+                log_fn(f"  ⚠ rel=next nav failed: {e}")
+
+        # Sub-strategy 2: next arrow
+        if not advanced:
+            if await _click_next_page_arrow(page):
+                html, fp, changed = await settle_after_pagination(page, cur_fp, log_fn)
+                if changed and fp not in seen_fps:
+                    seen_fps.add(fp)
+                    cur, cur_fp = page.url, fp
+                    pages.append((cur, html))
+                    log_fn(f"  📄 (next-arrow) page {len(pages)}: {cur[:80]}")
+                    advanced = True
+                elif not changed:
+                    log_fn("  ℹ️ next-arrow produced no content change")
+
+        # Sub-strategy 3: numbered page
+        if not advanced:
+            if await _click_numbered_page(page):
+                html, fp, changed = await settle_after_pagination(page, cur_fp, log_fn)
+                if changed and fp not in seen_fps:
+                    seen_fps.add(fp)
+                    cur, cur_fp = page.url, fp
+                    pages.append((cur, html))
+                    log_fn(f"  📄 (numbered) page {len(pages)}: {cur[:80]}")
+                    advanced = True
+
+        if not advanced:
+            break
+        await page.wait_for_timeout(CONFIG["pagination_delay_ms"])
+
+    return pages
+
+
+async def paginate_and_collect_html(page, start_url, log_fn=log):
+    """
+    Public entry point. Runs expand_initial (infinite scroll / accordions)
+    on the first page, then URL-paging, then click-paging, concatenating
+    results and deduplicating by structural fingerprint.
+
+    v6: if expand_initial reports that a 'Load More' button was clicked,
+    we skip the last-ditch '?page=2' URL guess — the page is an
+    infinite-scroll one whose pagination we've already consumed, and
+    appending a param would just fetch a regressed copy.
+    """
+    load_more_clicked = False
+    try:
+        load_more_clicked = await expand_initial(page, log_fn)
+    except Exception as e:
+        log_fn(f"  ⚠ expand_initial failed: {e}")
+
+    try:
+        start_html = await page.content()
+    except Exception:
+        start_html = ""
+    start_fp = structural_fingerprint(start_html)
+
+    log_fn(f"  📄 page 1: {start_url[:80]}")
+
+    # URL-paging first — cheaper, deterministic.
+    url_pages = await _paginate_by_url(page, start_url, start_html, start_fp, log_fn)
+
+    # If URL-paging couldn't advance past the start page, try click-paging.
+    if len(url_pages) == 1:
+        click_pages = await _paginate_by_click(page, start_url, start_html, start_fp, log_fn)
+        if len(click_pages) > 1:
+            return click_pages
+
+        # Last-ditch: append ?page=2 — but ONLY for pages that did NOT
+        # already use infinite-scroll (otherwise we'd fetch a regressed copy).
+        if load_more_clicked:
+            log_fn("  ⏭ skipping last-ditch ?page=2 (infinite-scroll site)")
+            return [(start_url, start_html)]
+
+        candidate = _first_url_with_page_param(start_url)
+        if candidate:
+            try:
+                resp = await page.goto(candidate, wait_until="domcontentloaded",
+                                       timeout=CONFIG["page_timeout"])
+                if resp and resp.status < 400:
+                    html, fp, changed = await settle_after_pagination(page, start_fp, log_fn)
+                    if changed and fp != start_fp:
+                        log_fn(f"  📄 (guessed-param) page 2: {candidate[:80]}")
+                        return [(start_url, start_html), (candidate, html)]
+            except Exception:
+                pass
+        return [(start_url, start_html)]
+
+    return url_pages
+
+
+# ========================= PAGE PARSING HELPERS =========================
 
 def extract_links_with_context(soup, base_url):
     seen = set()
@@ -405,14 +1147,15 @@ def extract_links_with_context(soup, base_url):
         items.append({"url": full, "text": clean_text(a.get_text())[:100]})
     return items
 
+
 def build_page_snapshot(soup, url):
     title = clean_text(soup.title.get_text()) if soup.title else ""
     for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "aside"]):
         tag.decompose()
 
     headings = []
-    for lvl in ("h1", "h2", "h3"):
-        for h in soup.find_all(lvl)[:10]:
+    for lvl in ("h1", "h2", "h3", "h4"):
+        for h in soup.find_all(lvl)[:15]:
             t = clean_text(h.get_text())
             if t and len(t) < 300:
                 headings.append({"level": lvl, "text": t})
@@ -430,34 +1173,51 @@ def build_page_snapshot(soup, url):
         if any(b in full.lower() for b in BAD):
             continue
         images.append(full)
-        if len(images) >= 10:
+        if len(images) >= 20:
             break
 
     cta = []
-    CTA_TEXTS = {"shop now", "redeem", "book now", "buy now", "visit website",
-                 "apply now", "get offer", "claim", "order now", "avail"}
+    CTA_TEXTS = {
+        "shop now", "redeem", "book now", "buy now", "visit website",
+        "apply now", "get offer", "claim", "order now", "avail",
+        "view details", "learn more", "know more",
+    }
     for a in soup.find_all("a", href=True):
         t = clean_text(a.get_text()).lower()
         if t in CTA_TEXTS:
             full = urljoin(url, a["href"])
             if not SKIP.search(full):
                 cta.append({"url": full, "text": t})
-        if len(cta) >= 10:
+        if len(cta) >= 20:
             break
 
-    return {"title": title, "text": text[:8000], "headings": headings,
-            "images": images, "cta_links": cta}
+    return {
+        "title": title,
+        "text": text[:14000],
+        "headings": headings,
+        "images": images,
+        "cta_links": cta,
+    }
 
-# ========================= STAGE 1: CRAWL =========================
+
+# ========================= STAGE 1: CRAWL + CLASSIFY =========================
 
 class URLCollector:
-    def __init__(self, start_url):
-        self.start = start_url
-        self.domain = urlparse(start_url).netloc.lower()
+    """
+    v5: carries a set of card_names per URL and dedups URLs GLOBALLY across
+    every seed card so shared pages aren't re-crawled.
+    """
+
+    def __init__(self, seeds, query):
+        # seeds: list of (url, card_name) tuples
+        self.seeds = seeds
+        self.query = query
+        self.domain = urlparse(seeds[0][0]).netloc.lower()
         self.visited = set()
         self.vlock = asyncio.Lock()
         self.queue = asyncio.Queue()
-        self.discovered = []
+        self.discovered = {}     # norm_url -> {"url":..., "text":..., "found_on":...}
+        self.url_to_cards = defaultdict(set)  # norm_url -> {card_name, ...}
         self.dlock = asyncio.Lock()
 
     async def try_visit(self, url):
@@ -475,24 +1235,12 @@ class URLCollector:
             return False
         return True
 
-    async def add_discovered(self, item):
+    async def add_discovered(self, item, card_names):
         async with self.dlock:
-            self.discovered.append(item)
-
-    def _looks_like_listing(self, url, text):
-        low = url.lower()
-        t = (text or "").lower()
-        if any(k in low for k in ["/category/", "/categories/", "/deals/",
-                                   "/offers/", "/section/", "/browse/"]):
-            return True
-        if re.search(r"[?&](page|p|offset)=\d+", low):
-            return True
-        if re.search(r"/page/\d+", low):
-            return True
-        if text and len(text) < 25 and not any(
-            skip in t for skip in ["read more", "view", "click"]):
-            return True
-        return False
+            n = norm_url(item["url"])
+            if n not in self.discovered:
+                self.discovered[n] = item
+            self.url_to_cards[n].update(card_names)
 
     async def worker(self, wid, page):
         while True:
@@ -500,14 +1248,18 @@ class URLCollector:
                 if len(self.visited) >= CONFIG["max_pages"]:
                     break
             try:
-                url = await asyncio.wait_for(self.queue.get(), timeout=8.0)
+                url, card_names = await asyncio.wait_for(
+                    self.queue.get(), timeout=8.0
+                )
             except asyncio.TimeoutError:
                 break
             if not await self.try_visit(url):
                 self.queue.task_done()
                 continue
 
-            log(f"[T{wid}][{len(self.visited)}] {url[:90]}")
+            log(f"[T{wid}][{len(self.visited)}] {url[:90]}  cards={sorted(card_names)}")
+            api_bucket = []
+            listener = attach_api_listeners(page, api_bucket, log)
             try:
                 await page.goto(url, wait_until="domcontentloaded",
                                 timeout=CONFIG["page_timeout"])
@@ -516,39 +1268,38 @@ class URLCollector:
                                                    timeout=CONFIG["idle_timeout"])
                 except PWTimeout:
                     pass
-                await expand_page(page)
-                html = await page.content()
+                pages_html = await paginate_and_collect_html(page, url, log)
+                for _url, html in pages_html:
+                    soup = BeautifulSoup(html, "html.parser")
+                    for item in extract_links_with_context(soup, _url):
+                        if not self.ok(item["url"]):
+                            continue
+                        if len(self.discovered) >= CONFIG["max_url_list"]:
+                            break
+                        item["found_on"] = _url
+                        await self.add_discovered(item, card_names)
+                # Also tag the page itself with the cards that reached it
+                async with self.dlock:
+                    self.url_to_cards[norm_url(url)].update(card_names)
             except Exception as e:
                 log(f"[T{wid}] ✗ {e}")
+            finally:
+                try:
+                    page.remove_listener("response", listener)
+                except Exception:
+                    pass
                 self.queue.task_done()
-                continue
-
-            soup = BeautifulSoup(html, "html.parser")
-
-            for item in extract_links_with_context(soup, url):
-                if not self.ok(item["url"]):
-                    continue
-                if len(self.discovered) >= CONFIG["max_url_list"]:
-                    break
-                item["found_on"] = url
-                await self.add_discovered(item)
-
-                if self._looks_like_listing(item["url"], item["text"]):
-                    async with self.vlock:
-                        if norm_url(item["url"]) not in self.visited:
-                            await self.queue.put(item["url"])
-
-            nxt = find_next_page(soup, url)
-            if nxt and self.ok(nxt):
-                async with self.vlock:
-                    if norm_url(nxt) not in self.visited:
-                        await self.queue.put(nxt)
-
-            self.queue.task_done()
             await page.wait_for_timeout(CONFIG["delay_ms"])
 
-    async def run(self):
-        await self.queue.put(self.start)
+    async def crawl_batch(self, seed_pairs):
+        """seed_pairs: [(url, {card_names})]"""
+        for u, cards in seed_pairs:
+            if self.ok(u) and norm_url(u) not in self.visited:
+                await self.queue.put((u, set(cards)))
+
+        if self.queue.empty():
+            return list(self.discovered.values())
+
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=CONFIG["headless"],
@@ -564,37 +1315,98 @@ class URLCollector:
             await asyncio.gather(*workers)
             await browser.close()
 
-        seen = set()
-        unique = []
-        for item in self.discovered:
-            n = norm_url(item["url"])
-            if n not in seen:
-                seen.add(n)
-                unique.append(item)
-        return unique
+        return list(self.discovered.values())
+
+
+async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
+    """
+    seeds: [(url, card_name), ...]
+    Returns (extract_urls_sorted, branch_urls_sorted, url_to_cards_dict)
+    """
+    collector = URLCollector(seeds, query)
+    classifications = {}
+    extract_urls = set()
+    branch_urls = set()
+
+    # Initial seed → queue (each seed is its own card)
+    initial = [(u, {c}) for (u, c) in seeds]
+    for u, c in seeds:
+        extract_urls.add(norm_url(u))
+        collector.url_to_cards[norm_url(u)].add(c)
+    seed_pairs = initial
+
+    for it in range(max_iterations):
+        log(f"\n--- Stage 1 iteration {it + 1} ---")
+        items = await collector.crawl_batch(seed_pairs)
+        log(f"Discovered total: {len(items)} URLs (visited {len(collector.visited)})")
+
+        unseen = [it_ for it_ in items if it_["url"] not in classifications]
+        if not unseen:
+            log("No new URLs to classify — done.")
+            break
+
+        log(f"Classifying {len(unseen)} new URLs with router...")
+        new_class = await llm_classify_urls(query, unseen, log)
+        classifications.update(new_class)
+
+        next_seeds = []
+        for url, cls in new_class.items():
+            n = norm_url(url)
+            if cls in ("LEAF", "BOTH"):
+                extract_urls.add(n)
+            if cls in ("BRANCH", "BOTH"):
+                branch_urls.add(n)
+                if n not in collector.visited:
+                    cards_for_this = collector.url_to_cards.get(n, set())
+                    next_seeds.append((url, set(cards_for_this)))
+
+        log(f"Extract set: {len(extract_urls)} | Branches to re-crawl: {len(next_seeds)}")
+
+        if not next_seeds:
+            log("No new BRANCH pages to crawl — done.")
+            break
+        seed_pairs = next_seeds[:50]
+
+    url_to_cards = {k: sorted(v) for k, v in collector.url_to_cards.items()}
+    return sorted(extract_urls), sorted(branch_urls), url_to_cards
+
 
 # ========================= STAGE 2: HYDRATE =========================
 
 class Hydrator:
-    def __init__(self, urls):
+    def __init__(self, urls, query, url_to_cards,
+                 all_input_cards, fanout_mode):
         self.urls = urls
+        self.query = query
+        self.url_to_cards = url_to_cards      # norm_url -> [card_name,...]
+        self.all_input_cards = all_input_cards  # set of every card in the input
+        self.fanout_mode = fanout_mode        # "all_input" | "crawl_set"
         self.queue = asyncio.Queue()
         self.rlock = asyncio.Lock()
         self.count = 0
+        self.seen_hashes = set()
         self._first = True
-        with open(CONFIG["output_file"], "w") as f:
+        with open(CONFIG["output_file"], "w", encoding="utf-8") as f:
             f.write("[\n")
 
-    async def append_record(self, rec):
+    async def append_records(self, records):
+        written = 0
         async with self.rlock:
             with open(CONFIG["output_file"], "a", encoding="utf-8") as f:
-                if not self._first:
-                    f.write(",\n")
-                json.dump(rec, f, ensure_ascii=False, indent=2)
-                self._first = False
-            self.count += 1
-            if self.count % 10 == 0:
-                log(f"  💾 {self.count} records saved")
+                for rec in records:
+                    h = record_hash(rec)
+                    if h in self.seen_hashes:
+                        continue
+                    self.seen_hashes.add(h)
+                    if not self._first:
+                        f.write(",\n")
+                    json.dump(rec, f, ensure_ascii=False, indent=2)
+                    self._first = False
+                    self.count += 1
+                    written += 1
+            if written and self.count % 10 < written:
+                log(f"  💾 {self.count} unique records saved")
+        return written
 
     async def worker(self, wid, page):
         while True:
@@ -603,7 +1415,11 @@ class Hydrator:
             except asyncio.TimeoutError:
                 break
 
-            log(f"[H{wid}][{self.count+1}] {url[:90]}")
+            page_card_hints = set(self.url_to_cards.get(norm_url(url), []))
+            log(f"[H{wid}][{self.count}] {url[:80]} hints={sorted(page_card_hints)}")
+
+            api_bucket = []
+            listener = attach_api_listeners(page, api_bucket, log)
             try:
                 await page.goto(url, wait_until="domcontentloaded",
                                 timeout=CONFIG["page_timeout"])
@@ -612,18 +1428,33 @@ class Hydrator:
                                                    timeout=CONFIG["idle_timeout"])
                 except PWTimeout:
                     pass
-                html = await page.content()
-                soup = BeautifulSoup(html, "html.parser")
-                snap = build_page_snapshot(soup, url)
-                rec = await asyncio.to_thread(extract_with_llm, url, snap, log)
-                await self.append_record(rec)
+                pages_html = await paginate_and_collect_html(page, url, log)
+                if api_bucket:
+                    log(f"  ⚡ {len(api_bucket)} API response(s) captured")
+
+                all_records = []
+                for page_url, html in pages_html:
+                    soup = BeautifulSoup(html, "html.parser")
+                    snap = build_page_snapshot(soup, page_url)
+                    snap["api_data"] = api_bucket
+                    records = await asyncio.to_thread(
+                        extract_with_llm, page_url, snap, self.query,
+                        page_card_hints, self.all_input_cards,
+                        self.fanout_mode, log
+                    )
+                    all_records.extend(records)
+
+                if all_records:
+                    written = await self.append_records(all_records)
+                    log(f"  → +{written} new records from {len(pages_html)} page(s) "
+                        f"(total {self.count})")
             except Exception as e:
                 log(f"[H{wid}] ✗ {e}")
-                rec = dict(EMPTY_RECORD)
-                rec["source_url"] = url
-                rec["benefit_url"] = url
-                await self.append_record(rec)
             finally:
+                try:
+                    page.remove_listener("response", listener)
+                except Exception:
+                    pass
                 self.queue.task_done()
             await page.wait_for_timeout(CONFIG["delay_ms"])
 
@@ -646,31 +1477,66 @@ class Hydrator:
             await asyncio.gather(*workers)
             await browser.close()
 
-        with open(CONFIG["output_file"], "a") as f:
+        with open(CONFIG["output_file"], "a", encoding="utf-8") as f:
             f.write("\n]\n")
+
 
 # ========================= MAIN =========================
 
+def _load_seeds(args):
+    """Return a list of (url, card_name) tuples from either --url or --cards."""
+    if args.cards:
+        data = json.loads(Path(args.cards).read_text(encoding="utf-8"))
+        seeds = []
+        for row in data:
+            u = row.get("url")
+            c = row.get("card_name") or ""
+            if u:
+                seeds.append((u, c))
+        if not seeds:
+            print("ERROR: cards.json had no usable entries")
+            sys.exit(1)
+        return seeds
+    if args.url:
+        return [(args.url, args.card_name or "")]
+    print("ERROR: provide either --url or --cards")
+    sys.exit(1)
+
+
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("url", help="Start URL")
+    ap.add_argument("--url", help="Single start URL")
+    ap.add_argument("--card-name", default="", help="Card name for single URL mode")
+    ap.add_argument("--cards", help="Path to cards.json for multi-card mode")
     ap.add_argument("--query", required=True, help="What you're looking for")
     ap.add_argument("--skip-crawl", action="store_true")
     ap.add_argument("--skip-hydrate", action="store_true")
+    ap.add_argument("--max-iterations", type=int, default=3)
+    ap.add_argument("--max-pagination", type=int,
+                    default=CONFIG["max_pagination_pages"])
+    ap.add_argument("--headful", action="store_true")
+    ap.add_argument("--fanout-mode", choices=["all_input", "crawl_set"],
+                    default="all_input",
+                    help="How to tag deals whose page doesn't name a card. "
+                         "'all_input' (default) = emit one record per card in "
+                         "the input list; 'crawl_set' = only cards whose BFS "
+                         "path actually reached that URL.")
     args = ap.parse_args()
+
+    CONFIG["max_pagination_pages"] = args.max_pagination
+    if args.headful:
+        CONFIG["headless"] = False
 
     if not os.environ.get("XAI_API_KEY"):
         print("ERROR: set XAI_API_KEY")
-        print("  Get a key at https://x.ai → Console → API Keys")
         sys.exit(1)
 
     global _log_fp
     _log_fp = open(CONFIG["log_file"], "w", encoding="utf-8")
     t0 = time.time()
 
-    # Verify xAI connectivity up front
     try:
-        test = xai().chat.completions.create(
+        xai().chat.completions.create(
             model=CONFIG["router_model"],
             max_tokens=10,
             messages=[{"role": "user", "content": "ping"}],
@@ -680,70 +1546,55 @@ async def main():
         log(f"✗ xAI connection failed: {e}")
         sys.exit(1)
 
+    seeds = _load_seeds(args)
+    all_input_cards = {c for (_, c) in seeds if c}
+    log(f"Seeds: {seeds}")
+    log(f"Input card universe ({len(all_input_cards)}): {sorted(all_input_cards)}")
+    log(f"Fan-out mode: {args.fanout_mode}")
+
     # --- STAGE 1 ---
     if not args.skip_crawl:
-        log(f"\n{'='*60}")
-        log(f"STAGE 1: CRAWL & COLLECT URLS")
-        log(f"{'='*60}")
-        log(f"Start: {args.url}")
-        log(f"Query: {args.query}")
+        log(f"\n{'=' * 60}\nSTAGE 1: CRAWL + CLASSIFY\n{'=' * 60}")
+        log(f"Query:  {args.query}")
         log(f"Router: {CONFIG['router_model']}")
 
-        collector = URLCollector(args.url)
-        discovered = await collector.run()
-        log(f"Discovered {len(discovered)} unique URLs")
+        leaf_urls, branch_urls, url_to_cards = await stage1_crawl_and_classify(
+            seeds, args.query, max_iterations=args.max_iterations
+        )
 
-        auto_keep, ambiguous, auto_skip = [], [], 0
-        for item in discovered:
-            c = fast_classify(item["url"])
-            if c == "keep":    auto_keep.append(item)
-            elif c == "skip":  auto_skip += 1
-            else:              ambiguous.append(item)
-        log(f"Regex auto-keep: {len(auto_keep)}")
-        log(f"Regex auto-skip: {auto_skip}")
-        log(f"Ambiguous (LLM): {len(ambiguous)}")
+        Path(CONFIG["leaf_file"]).write_text(
+            json.dumps(leaf_urls, indent=2, ensure_ascii=False), encoding="utf-8")
+        Path(CONFIG["branch_file"]).write_text(
+            json.dumps(branch_urls, indent=2, ensure_ascii=False), encoding="utf-8")
+        Path(CONFIG["cards_map_file"]).write_text(
+            json.dumps(url_to_cards, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        llm_kept = set()
-        if ambiguous:
-            log(f"Running Grok router on {len(ambiguous)} URLs...")
-            llm_kept = await llm_filter_urls(args.query, ambiguous, log)
-            log(f"LLM kept: {len(llm_kept)}")
-
-        final = [it["url"] for it in auto_keep] + list(llm_kept)
-        final = list(dict.fromkeys(norm_url(u) for u in final))
-
-        Path(CONFIG["urls_file"]).write_text(
-            json.dumps(final, indent=2, ensure_ascii=False), encoding="utf-8")
-        log(f"✓ Stage 1 done. {len(final)} URLs → {CONFIG['urls_file']}")
+        log(f"✓ Stage 1: {len(leaf_urls)} leaf, {len(branch_urls)} branch, "
+            f"{len(url_to_cards)} URL→cards mappings")
+        final = leaf_urls
     else:
-        final = json.loads(Path(CONFIG["urls_file"]).read_text())
-        log(f"Loaded {len(final)} URLs from {CONFIG['urls_file']}")
+        final = json.loads(Path(CONFIG["leaf_file"]).read_text())
+        url_to_cards = json.loads(Path(CONFIG["cards_map_file"]).read_text()) \
+            if Path(CONFIG["cards_map_file"]).exists() else {}
+        log(f"Loaded {len(final)} URLs / {len(url_to_cards)} mappings from disk")
 
     # --- STAGE 2 ---
     if not args.skip_hydrate and final:
-        log(f"\n{'='*60}")
-        log(f"STAGE 2: HYDRATE (Grok extraction)")
-        log(f"{'='*60}")
-        log(f"URLs: {len(final)}")
-        log(f"Extractor: {CONFIG['extractor_model']}")
+        log(f"\n{'=' * 60}\nSTAGE 2: BATCH EXTRACT\n{'=' * 60}")
+        log(f"URLs:       {len(final)}")
+        log(f"Extractor:  {CONFIG['extractor_model']}")
 
-        hyd = Hydrator(final)
+        hyd = Hydrator(final, args.query, url_to_cards,
+                       all_input_cards, args.fanout_mode)
         await hyd.run()
-        log(f"✓ Stage 2 done. {hyd.count} records → {CONFIG['output_file']}")
+        log(f"✓ Stage 2 done. {hyd.count} unique records → {CONFIG['output_file']}")
 
     # --- SUMMARY ---
     el = time.time() - t0
-    # xAI pricing as of 2026:
-    # Router (grok-4-1-fast): $0.20/M in, $0.50/M out
-    # Extractor (grok-4):     $3.00/M in, $15.00/M out
-    # Approximate split: router calls use small prompts, extractor uses larger
-    # We don't separate token usage by model here; rough est. assumes bulk is extractor.
     cost_hi = (_llm_stats["in_tokens"] * 3.0 + _llm_stats["out_tokens"] * 15.0) / 1_000_000
     cost_lo = (_llm_stats["in_tokens"] * 0.2 + _llm_stats["out_tokens"] * 0.5) / 1_000_000
-    log(f"\n{'='*60}")
-    log(f"SUMMARY")
-    log(f"{'='*60}")
-    log(f"Total time:       {el:.0f}s ({el/60:.1f} min)")
+    log(f"\n{'=' * 60}\nSUMMARY\n{'=' * 60}")
+    log(f"Total time:       {el:.0f}s ({el / 60:.1f} min)")
     log(f"Router calls:     {_llm_stats['router_calls']}")
     log(f"Extractor calls:  {_llm_stats['extractor_calls']}")
     log(f"Input tokens:     {_llm_stats['in_tokens']:,}")
@@ -751,5 +1602,9 @@ async def main():
     log(f"Est. cost range:  ${cost_lo:.2f} – ${cost_hi:.2f}")
     _log_fp.close()
 
+
 if __name__ == "__main__":
     asyncio.run(main())
+
+
+   
