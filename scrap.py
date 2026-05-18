@@ -44,7 +44,7 @@ Install:
     export XAI_API_KEY=xai-...
 
 Run — single URL:
-    python scraper_v6.py --url "https://www.emiratesnbd.com/en/deals/bon-appetit" \\
+    python scrap.py --url "https://www.emiratesnbd.com/en/deals/bon-appetit" \\
         --card-name "Skywards Infinite" --query "credit card deals"
 
 Run — multi-card single pass (one crawl, fan-out across all cards):
@@ -71,7 +71,10 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
 from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
+
+load_dotenv()
 
 try:
     from openai import OpenAI
@@ -92,17 +95,21 @@ CONFIG = {
     "same_domain":          True,
     "max_accordion_clicks": 25,
 
-    "max_pagination_pages":        100,
+    "max_pagination_pages":        1000,
     "pagination_delay_ms":         800,
     "pagination_content_timeout":  6000,   # settle_after_pagination budget
     "pagination_settle_interval":  400,    # poll period for hash-stable check
     "pagination_stable_polls":     2,      # N consecutive identical hashes = stable
 
+    "enable_filter_enum":          True,   # iterate filter chips/tabs per page
+    "max_filter_chips":            60,     # hard cap on chips clicked per page
+    "max_numbered_sweep":          1000,   # iteration cap for elided-pager walk
+
     "router_model":         "grok-4-1-fast-reasoning",
     "router_batch_size":    25,
     "extractor_model":      "grok-4.20-reasoning",
-    "max_url_list":         1500,
-    "extractor_max_tokens": 4000,
+    "max_url_list":         5000,
+    "extractor_max_tokens": 32000,
 
     "leaf_file":    "urls_leaf.json",
     "branch_file":  "urls_branch.json",
@@ -1074,16 +1081,309 @@ async def _paginate_by_click(page, start_url, start_html, start_fp, log_fn):
     return pages
 
 
+_PAGER_CONTAINER_JS = r"""
+(() => {
+  const sels = [
+    "[class*='pag']","[class*='pgn']",
+    "nav[aria-label*='pag' i]","ul[class*='page']","ol[class*='page']",
+    "[role='navigation']"
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const s of sels)
+    for (const c of document.querySelectorAll(s))
+      if (!seen.has(c)) { seen.add(c); out.push(c); }
+  if (out.length === 0) {
+    for (const box of document.querySelectorAll('ul, ol, div, nav')) {
+      const nums = Array.from(box.querySelectorAll('a, button'))
+        .map(e => parseInt((e.innerText || '').trim(), 10))
+        .filter(n => Number.isFinite(n));
+      if (nums.length >= 3) {
+        const sorted = [...nums].sort((a,b)=>a-b);
+        let seq = 0;
+        for (let i = 1; i < sorted.length; i++)
+          if (sorted[i] === sorted[i-1] + 1) seq++;
+        if (seq >= 2) out.push(box);
+      }
+    }
+  }
+  return out;
+})
+"""
+
+
+async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
+    """
+    Fingerprint-driven fallback for SPAs that mark active state via hashed
+    utility classes or inline styles instead of .active/.current/[aria-current].
+
+    Walks an *elided* pager (e.g. [1][2][3] … [23]) by re-discovering visible
+    numeric chips after every click. Each iteration picks the smallest
+    not-yet-visited number visible right now and clicks it. This lets us
+    advance through pages 4..22 that only appear after clicking forward.
+    """
+    list_js = "(() => { const fn = " + _PAGER_CONTAINER_JS + r"""
+    ; const containers = fn();
+    const nums = new Set();
+    for (const c of containers) {
+      for (const el of c.querySelectorAll('a, button, [role="button"]')) {
+        const t = (el.innerText || '').trim();
+        const n = parseInt(t, 10);
+        if (!Number.isFinite(n)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) continue;
+        nums.add(n);
+      }
+    }
+    return [...nums].sort((a, b) => a - b);
+    })()
+    """
+
+    click_js = "((args) => { const fn = " + _PAGER_CONTAINER_JS + r"""
+    ; const containers = fn();
+    for (const c of containers) {
+      const els = Array.from(c.querySelectorAll('a, button, [role="button"]'));
+      for (const el of els) {
+        const t = (el.innerText || '').trim();
+        if (parseInt(t, 10) === args.n) {
+          const r = el.getBoundingClientRect();
+          if (r.width < 4 || r.height < 4) continue;
+          el.scrollIntoView({block: 'center'});
+          el.click();
+          return true;
+        }
+      }
+    }
+    return false;
+    })
+    """
+
+    out = []
+    cap = CONFIG["max_numbered_sweep"]
+    cur_fp = start_fp
+    visited_nums = set()
+    failed_nums = set()
+    iterations = 0
+
+    while iterations < cap:
+        iterations += 1
+        try:
+            visible = await page.evaluate(list_js) or []
+        except Exception:
+            break
+
+        next_n = next(
+            (n for n in visible
+             if isinstance(n, int) and n >= 2
+             and n not in visited_nums and n not in failed_nums),
+            None,
+        )
+        if next_n is None:
+            break
+
+        try:
+            clicked = await page.evaluate(click_js, {"n": next_n})
+        except Exception:
+            clicked = False
+        if not clicked:
+            failed_nums.add(next_n)
+            continue
+
+        html, fp, changed = await settle_after_pagination(page, cur_fp, log_fn)
+        if changed and fp not in seen_fps:
+            visited_nums.add(next_n)
+            seen_fps.add(fp)
+            out.append((page.url, html))
+            log_fn(f"  📄 (numbered-fp) page {next_n}: {page.url[:80]}")
+            cur_fp = fp
+            await page.wait_for_timeout(CONFIG["pagination_delay_ms"])
+        else:
+            failed_nums.add(next_n)
+
+    return out
+
+
+# ========================= FILTER ENUMERATION =========================
+#
+# Filters (category chips, tabs, dropdowns) often reveal *disjoint* sets of
+# offers on SPAs whose URL doesn't change. The enumerator finds chip-like
+# groups near the result list, clicks each chip in turn, and runs pagination
+# under the resulting filtered state. Same URL, multiple content views.
+
+_DISCOVER_FILTERS_JS = r"""
+() => {
+  const RESULT_HINTS = ['deal','offer','promo','benefit','merchant',
+    'campaign','reward','privilege','listing','tile','card','result'];
+  const SKIP_RE = /(login|sign\s*in|sign\s*up|register|share|copy|menu|search|close|cancel|reset|cookie|consent|accept|reject|learn\s*more|language|english|arabic|عربي)/i;
+
+  const cssPath = (el) => {
+    const parts = [];
+    let n = el;
+    while (n && n.nodeType === 1 && parts.length < 6) {
+      let s = n.tagName.toLowerCase();
+      if (n.id) { s += '#' + CSS.escape(n.id); parts.unshift(s); break; }
+      if (n.parentElement) {
+        const sib = Array.from(n.parentElement.children).filter(c => c.tagName === n.tagName);
+        if (sib.length > 1) s += ':nth-of-type(' + (sib.indexOf(n) + 1) + ')';
+      }
+      parts.unshift(s);
+      n = n.parentElement;
+    }
+    return parts.join(' > ');
+  };
+
+  const looksLikeResultArea = (root) => {
+    if (!root) return false;
+    const html = (root.outerHTML || '').toLowerCase().slice(0, 4000);
+    return RESULT_HINTS.some(h => html.includes(h));
+  };
+
+  const groups = [];
+  const seenParents = new Set();
+  const candidates = document.querySelectorAll('div, ul, ol, nav, section');
+  for (const parent of candidates) {
+    if (seenParents.has(parent)) continue;
+    const kids = Array.from(parent.children).filter(c =>
+      ['BUTTON','A','LI','DIV','SPAN'].includes(c.tagName));
+    if (kids.length < 2 || kids.length > 12) continue;
+
+    const labels = [];
+    let ok = true;
+    for (const k of kids) {
+      const r = k.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) { ok = false; break; }
+      if (k.querySelector('input, textarea, select, form')) { ok = false; break; }
+      const t = (k.innerText || '').trim().replace(/\s+/g, ' ');
+      if (!t || t.length > 40) { ok = false; break; }
+      if (SKIP_RE.test(t)) { ok = false; break; }
+      const clickable = k.tagName === 'BUTTON' || k.tagName === 'A'
+        || k.getAttribute('role') === 'button'
+        || !!k.querySelector('button, a, [role=button]')
+        || (window.getComputedStyle(k).cursor === 'pointer');
+      if (!clickable) { ok = false; break; }
+      labels.push(t);
+    }
+    if (!ok) continue;
+    const numCount = labels.filter(l => /^\d+$/.test(l)).length;
+    if (numCount >= labels.length - 1) continue;   // it's a pager, not filters
+    const grandparent = parent.parentElement || parent;
+    if (!looksLikeResultArea(grandparent) && !looksLikeResultArea(parent)) continue;
+
+    seenParents.add(parent);
+    groups.push({ path: cssPath(parent), labels });
+    if (groups.length >= 6) break;
+  }
+  return groups;
+}
+"""
+
+
+async def _discover_filter_groups(page):
+    try:
+        return await page.evaluate(_DISCOVER_FILTERS_JS) or []
+    except Exception:
+        return []
+
+
+async def _click_filter_chip(page, group_path, label_idx):
+    js = """
+    (args) => {
+      const parent = document.querySelector(args.path);
+      if (!parent) return false;
+      const kids = Array.from(parent.children).filter(c =>
+        ['BUTTON','A','LI','DIV','SPAN'].includes(c.tagName));
+      const k = kids[args.idx];
+      if (!k) return false;
+      const target = (k.tagName === 'BUTTON' || k.tagName === 'A')
+        ? k
+        : (k.querySelector('button, a, [role=button]') || k);
+      target.scrollIntoView({block: 'center'});
+      target.click();
+      return true;
+    }
+    """
+    try:
+        return bool(await page.evaluate(js, {"path": group_path, "idx": label_idx}))
+    except Exception:
+        return False
+
+
+async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
+    """
+    Discover filter chip groups on the current page, then for each chip:
+      1. Re-navigate to start_url (clean state).
+      2. Click the chip, settle on a new fingerprint.
+      3. Run URL-paging + click-paging + numbered-fp sweep under that state.
+    Returns list of (url, html) pairs for every NEW fingerprint encountered.
+    """
+    groups = await _discover_filter_groups(page)
+    if not groups:
+        return []
+    total_chips = sum(len(g.get("labels", [])) for g in groups)
+    log_fn(f"  🔎 filter groups: {len(groups)} ({total_chips} chips)")
+
+    out = []
+    cap = CONFIG["max_filter_chips"]
+    tried = 0
+    silent_log = lambda _m: None   # noqa: E731
+
+    for gi, g in enumerate(groups):
+        for li, label in enumerate(g.get("labels", [])):
+            if tried >= cap:
+                log_fn(f"  ⏹ filter sweep cap reached ({cap})")
+                return out
+            tried += 1
+            try:
+                await page.goto(start_url, wait_until="domcontentloaded",
+                                timeout=CONFIG["page_timeout"])
+                await expand_initial(page, log_fn=silent_log)
+                base_html = await page.content()
+                base_fp = structural_fingerprint(base_html)
+            except Exception as e:
+                log_fn(f"  ⚠ filter re-nav failed: {e}")
+                continue
+
+            if not await _click_filter_chip(page, g["path"], li):
+                continue
+            html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
+            if not changed or fp in seen_fps:
+                continue
+            seen_fps.add(fp)
+            out.append((page.url, html))
+            log_fn(f"  🎛 filter [{gi}.{li}] '{label[:30]}' → new view")
+
+            # Paginate under this filtered state.
+            sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
+            for su, sh in sub_url[1:]:
+                sfp = structural_fingerprint(sh)
+                if sfp not in seen_fps:
+                    seen_fps.add(sfp)
+                    out.append((su, sh))
+            if len(sub_url) == 1:
+                sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
+                for su, sh in sub_click[1:]:
+                    sfp = structural_fingerprint(sh)
+                    if sfp not in seen_fps:
+                        seen_fps.add(sfp)
+                        out.append((su, sh))
+                sub_sweep = await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log)
+                out.extend(sub_sweep)
+    return out
+
+
 async def paginate_and_collect_html(page, start_url, log_fn=log):
     """
-    Public entry point. Runs expand_initial (infinite scroll / accordions)
-    on the first page, then URL-paging, then click-paging, concatenating
-    results and deduplicating by structural fingerprint.
+    Public entry point. Runs (in order):
+      1. expand_initial — infinite scroll, Load-More, accordions.
+      2. URL-param paging.
+      3. click-paging (rel=next / arrow / numbered with active marker).
+      4. Fingerprint-driven numbered-page sweep (SPAs without aria-current).
+      5. Last-ditch ?page=2 URL guess.
+      6. Filter enumeration — clicks each filter chip and paginates under it.
 
-    v6: if expand_initial reports that a 'Load More' button was clicked,
-    we skip the last-ditch '?page=2' URL guess — the page is an
-    infinite-scroll one whose pagination we've already consumed, and
-    appending a param would just fetch a regressed copy.
+    All strategies dedupe by structural fingerprint, so a site that paginates
+    or filters without changing its URL still produces multiple distinct
+    page snapshots.
     """
     load_more_clicked = False
     try:
@@ -1099,21 +1399,34 @@ async def paginate_and_collect_html(page, start_url, log_fn=log):
 
     log_fn(f"  📄 page 1: {start_url[:80]}")
 
-    # URL-paging first — cheaper, deterministic.
+    all_pages = [(start_url, start_html)]
+    seen_fps = {start_fp}
+
     url_pages = await _paginate_by_url(page, start_url, start_html, start_fp, log_fn)
+    for u, h in url_pages[1:]:
+        fp = structural_fingerprint(h)
+        if fp not in seen_fps:
+            seen_fps.add(fp)
+            all_pages.append((u, h))
 
-    # If URL-paging couldn't advance past the start page, try click-paging.
-    if len(url_pages) == 1:
+    if len(all_pages) == 1:
         click_pages = await _paginate_by_click(page, start_url, start_html, start_fp, log_fn)
-        if len(click_pages) > 1:
-            return click_pages
+        for u, h in click_pages[1:]:
+            fp = structural_fingerprint(h)
+            if fp not in seen_fps:
+                seen_fps.add(fp)
+                all_pages.append((u, h))
 
-        # Last-ditch: append ?page=2 — but ONLY for pages that did NOT
-        # already use infinite-scroll (otherwise we'd fetch a regressed copy).
-        if load_more_clicked:
-            log_fn("  ⏭ skipping last-ditch ?page=2 (infinite-scroll site)")
-            return [(start_url, start_html)]
+    if len(all_pages) == 1:
+        try:
+            cur_html = await page.content()
+            cur_fp = structural_fingerprint(cur_html)
+        except Exception:
+            cur_fp = start_fp
+        sweep_pages = await _sweep_numbered_pages_fp(page, cur_fp, seen_fps, log_fn)
+        all_pages.extend(sweep_pages)
 
+    if len(all_pages) == 1 and not load_more_clicked:
         candidate = _first_url_with_page_param(start_url)
         if candidate:
             try:
@@ -1121,14 +1434,26 @@ async def paginate_and_collect_html(page, start_url, log_fn=log):
                                        timeout=CONFIG["page_timeout"])
                 if resp and resp.status < 400:
                     html, fp, changed = await settle_after_pagination(page, start_fp, log_fn)
-                    if changed and fp != start_fp:
+                    if changed and fp not in seen_fps:
+                        seen_fps.add(fp)
+                        all_pages.append((candidate, html))
                         log_fn(f"  📄 (guessed-param) page 2: {candidate[:80]}")
-                        return [(start_url, start_html), (candidate, html)]
             except Exception:
                 pass
-        return [(start_url, start_html)]
+    elif len(all_pages) == 1 and load_more_clicked:
+        log_fn("  ⏭ skipping last-ditch ?page=2 (infinite-scroll site)")
 
-    return url_pages
+    if CONFIG.get("enable_filter_enum", True):
+        try:
+            filter_pages = await _enumerate_filter_views(
+                page, start_url, start_fp, seen_fps, log_fn,
+            )
+            all_pages.extend(filter_pages)
+        except Exception as e:
+            log_fn(f"  ⚠ filter enumeration failed: {e}")
+
+    log_fn(f"  ✓ collected {len(all_pages)} distinct page snapshot(s)")
+    return all_pages
 
 
 # ========================= PAGE PARSING HELPERS =========================
