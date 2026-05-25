@@ -60,11 +60,13 @@ Run — multi-card single pass (one crawl, fan-out across all cards):
 
 import argparse
 import asyncio
+import contextvars
 import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -75,6 +77,35 @@ from dotenv import load_dotenv
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
 load_dotenv()
+
+
+# -------- Per-job context (so the API can run jobs in parallel) ----------
+# Each /scrape call sets these ContextVars to its own temp dir / log file /
+# stats dict. The CLI leaves them unset and we fall back to module-level
+# defaults so single-shot scrap.py runs keep their existing behavior.
+_output_dir_var = contextvars.ContextVar("scrape_output_dir", default=None)
+_log_fp_var     = contextvars.ContextVar("scrape_log_fp", default=None)
+_llm_stats_var  = contextvars.ContextVar("scrape_llm_stats", default=None)
+
+
+def get_output_dir():
+    d = _output_dir_var.get()
+    return Path(d) if d else Path(".")
+
+
+def out_path(config_key):
+    """Resolve a CONFIG file-path key to an absolute path under the active
+    output dir. Falls back to cwd in CLI mode."""
+    return get_output_dir() / CONFIG[config_key]
+
+
+def get_llm_stats():
+    """Return the active stats dict (per-job in API mode, module-level
+    fallback otherwise)."""
+    s = _llm_stats_var.get()
+    if s is not None:
+        return s
+    return _llm_stats_default
 
 try:
     from openai import OpenAI
@@ -190,8 +221,10 @@ Fields:
 # ========================= xAI CLIENT =========================
 
 _xai_client = None
-_llm_stats = {"router_calls": 0, "extractor_calls": 0,
-              "in_tokens": 0, "out_tokens": 0}
+_llm_stats_default = {"router_calls": 0, "extractor_calls": 0,
+                      "in_tokens": 0, "out_tokens": 0}
+# Back-compat alias — older code reads _llm_stats directly.
+_llm_stats = _llm_stats_default
 
 
 def xai():
@@ -213,9 +246,10 @@ def llm_call(model, system, user, max_tokens=2000):
             {"role": "user",   "content": user},
         ],
     )
+    stats = get_llm_stats()
     if resp.usage:
-        _llm_stats["in_tokens"]  += resp.usage.prompt_tokens or 0
-        _llm_stats["out_tokens"] += resp.usage.completion_tokens or 0
+        stats["in_tokens"]  += resp.usage.prompt_tokens or 0
+        stats["out_tokens"] += resp.usage.completion_tokens or 0
     return resp.choices[0].message.content or ""
 
 
@@ -266,7 +300,7 @@ async def llm_classify_urls(query, url_items, log_fn):
             resp = await asyncio.to_thread(
                 llm_call, CONFIG["router_model"], ROUTER_SYSTEM, prompt, 3000
             )
-            _llm_stats["router_calls"] += 1
+            get_llm_stats()["router_calls"] += 1
             data = parse_json(resp)
             if isinstance(data, dict):
                 for u, v in data.items():
@@ -478,7 +512,7 @@ Return ONLY the JSON object with "records".
             prompt,
             CONFIG["extractor_max_tokens"],
         )
-        _llm_stats["extractor_calls"] += 1
+        get_llm_stats()["extractor_calls"] += 1
         data = parse_json(resp)
         records = data.get("records", []) if isinstance(data, dict) else []
         if not isinstance(records, list):
@@ -505,7 +539,7 @@ Return JSON: {{"records": [ ... ]}}
                 api_prompt,
                 CONFIG["extractor_max_tokens"],
             )
-            _llm_stats["extractor_calls"] += 1
+            get_llm_stats()["extractor_calls"] += 1
             data2 = parse_json(resp2)
             records2 = data2.get("records", []) if isinstance(data2, dict) else []
             cleaned = _clean_and_fanout(records2, url)
@@ -595,15 +629,20 @@ def structural_fingerprint(html: str) -> str:
 
 # ========================= LOGGING =========================
 
+# Module-level fallback; per-job log fp lives in _log_fp_var.
 _log_fp = None
 
 
 def log(msg):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
-    if _log_fp:
-        _log_fp.write(line + "\n")
-        _log_fp.flush()
+    fp = _log_fp_var.get() or _log_fp
+    if fp:
+        try:
+            fp.write(line + "\n")
+            fp.flush()
+        except Exception:
+            pass
 
 
 # ========================= API INTERCEPTION =========================
@@ -2385,13 +2424,13 @@ class Hydrator:
         self.count = 0
         self.seen_hashes = set()
         self._first = True
-        with open(CONFIG["output_file"], "w", encoding="utf-8") as f:
+        with open(str(out_path("output_file")), "w", encoding="utf-8") as f:
             f.write("[\n")
 
     async def append_records(self, records):
         written = 0
         async with self.rlock:
-            with open(CONFIG["output_file"], "a", encoding="utf-8") as f:
+            with open(str(out_path("output_file")), "a", encoding="utf-8") as f:
                 for rec in records:
                     h = record_hash(rec)
                     if h in self.seen_hashes:
@@ -2476,7 +2515,7 @@ class Hydrator:
             await asyncio.gather(*workers)
             await browser.close()
 
-        with open(CONFIG["output_file"], "a", encoding="utf-8") as f:
+        with open(str(out_path("output_file")), "a", encoding="utf-8") as f:
             f.write("\n]\n")
 
 
@@ -2500,6 +2539,158 @@ def _load_seeds(args):
         return [(args.url, args.card_name or "")]
     print("ERROR: provide either --url or --cards")
     sys.exit(1)
+
+
+async def run_scrape(*, seeds, query, output_dir=None,
+                     max_iterations=3, max_pagination=None,
+                     fanout_mode="all_input", card_filter="",
+                     headless=True, skip_crawl=False, skip_hydrate=False):
+    """
+    Programmatic entry point — used by both the CLI and the API.
+
+    Each call binds its own output_dir / log file / llm-stats dict via
+    contextvars, so concurrent run_scrape() calls in the same process
+    write to disjoint files and accumulate stats independently.
+
+    Returns: (records: list[dict], stats: dict).
+    The records are the raw EMPTY_RECORD-shaped dicts written to
+    output.json — caller can hydrate_to_benefits() them.
+    """
+    if output_dir is None:
+        output_dir = Path(tempfile.mkdtemp(prefix="scrape-"))
+    else:
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Per-job context. Each variable is scoped to this coroutine's task and
+    # everything it awaits — sibling run_scrape() coroutines see their own.
+    _output_dir_var.set(str(output_dir))
+    job_stats = {"router_calls": 0, "extractor_calls": 0,
+                 "in_tokens": 0, "out_tokens": 0}
+    _llm_stats_var.set(job_stats)
+
+    if max_pagination is not None:
+        # CONFIG is module-global so we don't mutate it here; pass via param
+        # path instead. For now this is a soft override — if you need
+        # per-job pagination caps the CLI flag is the only consumer.
+        pass
+
+    log_fp = open(output_dir / CONFIG["log_file"], "w", encoding="utf-8")
+    _log_fp_var.set(log_fp)
+    t0 = time.time()
+
+    try:
+        if not os.environ.get("XAI_API_KEY"):
+            raise RuntimeError("XAI_API_KEY environment variable not set")
+
+        all_input_cards = {c for (_, c) in seeds if c}
+        log(f"Output dir:   {output_dir}")
+        log(f"Seeds:        {seeds}")
+        log(f"Input cards:  {sorted(all_input_cards)}")
+        log(f"Fan-out:      {fanout_mode}")
+        if card_filter:
+            log(f"🎯 Card filter active: only deals for '{card_filter}' will be saved")
+
+        # ---- STAGE 1 ----
+        if not skip_crawl:
+            log(f"\n{'=' * 60}\nSTAGE 1: CRAWL + CLASSIFY\n{'=' * 60}")
+            log(f"Query:  {query}")
+            leaf_urls, branch_urls, url_to_cards = await stage1_crawl_and_classify(
+                seeds, query, max_iterations=max_iterations,
+            )
+            (output_dir / CONFIG["leaf_file"]).write_text(
+                json.dumps(leaf_urls, indent=2, ensure_ascii=False), encoding="utf-8")
+            (output_dir / CONFIG["branch_file"]).write_text(
+                json.dumps(branch_urls, indent=2, ensure_ascii=False), encoding="utf-8")
+            (output_dir / CONFIG["cards_map_file"]).write_text(
+                json.dumps(url_to_cards, indent=2, ensure_ascii=False), encoding="utf-8")
+            log(f"✓ Stage 1: {len(leaf_urls)} leaf, {len(branch_urls)} branch")
+            final_urls = leaf_urls
+        else:
+            final_urls = json.loads((output_dir / CONFIG["leaf_file"]).read_text())
+            url_to_cards_path = output_dir / CONFIG["cards_map_file"]
+            url_to_cards = (json.loads(url_to_cards_path.read_text())
+                            if url_to_cards_path.exists() else {})
+            log(f"Loaded {len(final_urls)} URLs / {len(url_to_cards)} mappings from disk")
+
+        # ---- STAGE 2 ----
+        if not skip_hydrate and final_urls:
+            log(f"\n{'=' * 60}\nSTAGE 2: BATCH EXTRACT\n{'=' * 60}")
+            log(f"URLs:       {len(final_urls)}")
+            hyd = Hydrator(final_urls, query, url_to_cards,
+                           all_input_cards, fanout_mode,
+                           card_filter=card_filter)
+            await hyd.run()
+            log(f"✓ Stage 2 done. {hyd.count} records → {out_path('output_file')}")
+
+        # ---- Load results ----
+        out_file = output_dir / CONFIG["output_file"]
+        records = json.loads(out_file.read_text()) if out_file.exists() else []
+
+        elapsed = time.time() - t0
+        cost_hi = (job_stats["in_tokens"] * 3.0 + job_stats["out_tokens"] * 15.0) / 1_000_000
+        cost_lo = (job_stats["in_tokens"] * 0.2 + job_stats["out_tokens"] * 0.5) / 1_000_000
+        stats = {
+            **job_stats,
+            "elapsed_seconds":   round(elapsed, 1),
+            "records":           len(records),
+            "output_dir":        str(output_dir),
+            "cost_estimate_usd": {"low": round(cost_lo, 4), "high": round(cost_hi, 4)},
+        }
+        log(f"\n{'=' * 60}\nSUMMARY\n{'=' * 60}")
+        log(f"Total time:       {elapsed:.0f}s ({elapsed / 60:.1f} min)")
+        log(f"Router calls:     {job_stats['router_calls']}")
+        log(f"Extractor calls:  {job_stats['extractor_calls']}")
+        log(f"Tokens (in/out):  {job_stats['in_tokens']:,} / {job_stats['out_tokens']:,}")
+        log(f"Est. cost:        ${cost_lo:.2f} – ${cost_hi:.2f}")
+        return records, stats
+    finally:
+        try:
+            log_fp.close()
+        except Exception:
+            pass
+
+
+def hydrate_to_benefits(records, *, card_id, bank_id,
+                        scrape_type="auto",
+                        valid_from=0, valid_until=0,
+                        now_ms=None):
+    """
+    Map raw extractor records to the Benefits Go-struct shape (BSON tags
+    used as JSON keys). Drops the extra crawler fields (card_name,
+    needs_geocoding, is_chain) that have no Benefits column.
+
+    timestamps are int64 epoch milliseconds. now_ms defaults to current
+    wall-clock for created_at / updated_at.
+    """
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+
+    out = []
+    for r in records:
+        out.append({
+            "card_id":            card_id,
+            "title":              r.get("title", "") or "",
+            "merchant":           r.get("merchant_name", "") or "",
+            "merchant_image_url": r.get("image_url", "") or "",
+            "benefit_type":       r.get("benefit_type", "") or "",
+            "category":           r.get("category", "") or "",
+            "value":              r.get("value", "") or "",
+            "bank_id":            bank_id,
+            "location":           r.get("location", "") or "",
+            "source_url":         r.get("source_url", "") or "",
+            "benefits_url":       r.get("benefit_url", "") or r.get("source_url", "") or "",
+            "description":        r.get("description", "") or "",
+            "terms":              r.get("terms", "") or "",
+            "scrape_type":        scrape_type,
+            "benefit_latitude":   float(r.get("benefit_latitude") or 0),
+            "benefit_longitude":  float(r.get("benefit_longitude") or 0),
+            "valid_from":         int(valid_from or 0),
+            "valid_until":        int(valid_until or 0),
+            "created_at":         int(now_ms),
+            "updated_at":         int(now_ms),
+        })
+    return out
 
 
 async def main():
@@ -2537,79 +2728,19 @@ async def main():
         print("ERROR: set XAI_API_KEY")
         sys.exit(1)
 
-    global _log_fp
-    _log_fp = open(CONFIG["log_file"], "w", encoding="utf-8")
-    t0 = time.time()
-
-    try:
-        xai().chat.completions.create(
-            model=CONFIG["router_model"],
-            max_tokens=10,
-            messages=[{"role": "user", "content": "ping"}],
-        )
-        log(f"✓ xAI API reachable ({CONFIG['router_model']})")
-    except Exception as e:
-        log(f"✗ xAI connection failed: {e}")
-        sys.exit(1)
-
     seeds = _load_seeds(args)
-    all_input_cards = {c for (_, c) in seeds if c}
-    log(f"Seeds: {seeds}")
-    log(f"Input card universe ({len(all_input_cards)}): {sorted(all_input_cards)}")
-    log(f"Fan-out mode: {args.fanout_mode}")
-    if args.card_filter:
-        log(f"🎯 Card filter active: only deals for '{args.card_filter}' will be saved")
-
-    # --- STAGE 1 ---
-    if not args.skip_crawl:
-        log(f"\n{'=' * 60}\nSTAGE 1: CRAWL + CLASSIFY\n{'=' * 60}")
-        log(f"Query:  {args.query}")
-        log(f"Router: {CONFIG['router_model']}")
-
-        leaf_urls, branch_urls, url_to_cards = await stage1_crawl_and_classify(
-            seeds, args.query, max_iterations=args.max_iterations
-        )
-
-        Path(CONFIG["leaf_file"]).write_text(
-            json.dumps(leaf_urls, indent=2, ensure_ascii=False), encoding="utf-8")
-        Path(CONFIG["branch_file"]).write_text(
-            json.dumps(branch_urls, indent=2, ensure_ascii=False), encoding="utf-8")
-        Path(CONFIG["cards_map_file"]).write_text(
-            json.dumps(url_to_cards, indent=2, ensure_ascii=False), encoding="utf-8")
-
-        log(f"✓ Stage 1: {len(leaf_urls)} leaf, {len(branch_urls)} branch, "
-            f"{len(url_to_cards)} URL→cards mappings")
-        final = leaf_urls
-    else:
-        final = json.loads(Path(CONFIG["leaf_file"]).read_text())
-        url_to_cards = json.loads(Path(CONFIG["cards_map_file"]).read_text()) \
-            if Path(CONFIG["cards_map_file"]).exists() else {}
-        log(f"Loaded {len(final)} URLs / {len(url_to_cards)} mappings from disk")
-
-    # --- STAGE 2 ---
-    if not args.skip_hydrate and final:
-        log(f"\n{'=' * 60}\nSTAGE 2: BATCH EXTRACT\n{'=' * 60}")
-        log(f"URLs:       {len(final)}")
-        log(f"Extractor:  {CONFIG['extractor_model']}")
-
-        hyd = Hydrator(final, args.query, url_to_cards,
-                       all_input_cards, args.fanout_mode,
-                       card_filter=args.card_filter)
-        await hyd.run()
-        log(f"✓ Stage 2 done. {hyd.count} unique records → {CONFIG['output_file']}")
-
-    # --- SUMMARY ---
-    el = time.time() - t0
-    cost_hi = (_llm_stats["in_tokens"] * 3.0 + _llm_stats["out_tokens"] * 15.0) / 1_000_000
-    cost_lo = (_llm_stats["in_tokens"] * 0.2 + _llm_stats["out_tokens"] * 0.5) / 1_000_000
-    log(f"\n{'=' * 60}\nSUMMARY\n{'=' * 60}")
-    log(f"Total time:       {el:.0f}s ({el / 60:.1f} min)")
-    log(f"Router calls:     {_llm_stats['router_calls']}")
-    log(f"Extractor calls:  {_llm_stats['extractor_calls']}")
-    log(f"Input tokens:     {_llm_stats['in_tokens']:,}")
-    log(f"Output tokens:    {_llm_stats['out_tokens']:,}")
-    log(f"Est. cost range:  ${cost_lo:.2f} – ${cost_hi:.2f}")
-    _log_fp.close()
+    # CLI writes artifacts to cwd — pass output_dir="." so run_scrape's
+    # contextvar lookup resolves leaf/branch/output to the working dir.
+    await run_scrape(
+        seeds=seeds,
+        query=args.query,
+        output_dir=".",
+        max_iterations=args.max_iterations,
+        fanout_mode=args.fanout_mode,
+        card_filter=args.card_filter,
+        skip_crawl=args.skip_crawl,
+        skip_hydrate=args.skip_hydrate,
+    )
 
 
 if __name__ == "__main__":
