@@ -338,9 +338,19 @@ def _build_card_context_block(page_card_hints, all_input_cards):
 {hint_line}"""
 
 
+def _card_matches_filter(card_name, card_filter):
+    """Case-insensitive substring match — tolerates filter='Solitaire'
+    vs LLM-emitted card_name='Mashreq Solitaire Credit Card'."""
+    if not card_filter:
+        return True
+    a = (card_name or "").strip().lower()
+    b = card_filter.strip().lower()
+    return bool(a) and (a == b or b in a or a in b)
+
+
 def extract_with_llm(url, snapshot, query,
                      page_card_hints, all_input_cards, fanout_mode,
-                     log_fn):
+                     log_fn, card_filter=""):
     """
     Hybrid extraction: DOM text + intercepted API data + card context.
 
@@ -360,7 +370,21 @@ def extract_with_llm(url, snapshot, query,
     api_data = snapshot.get("api_data", [])
     card_block = _build_card_context_block(page_card_hints, all_input_cards)
 
-    prompt = f"""User's goal: {query}
+    filter_block = ""
+    if card_filter:
+        filter_block = f"""
+
+STRICT CARD FILTER — return ONLY deals for: "{card_filter}"
+  • Include a deal if the page text, badge, section heading, or surrounding
+    visual context ties it to "{card_filter}" (exact name or a clearly
+    abbreviated/qualified form of it, e.g. 'Solitaire' ⇄ 'Mashreq Solitaire').
+  • Include a deal if it is universal to ALL of this issuer's cards (no
+    card-specific gating on the page) — in that case set card_name = "{card_filter}".
+  • SKIP every deal that the page ties to a DIFFERENT specific card.
+  • If unsure, prefer to INCLUDE rather than drop. Python will re-filter.
+"""
+
+    prompt = f"""User's goal: {query}{filter_block}
 
 URL: {url}
 
@@ -395,6 +419,10 @@ Return ONLY the JSON object with "records".
         Pick which cards a record should be fanned out to when the LLM
         left card_name empty.
         """
+        # When the user pinned a single card via --card-filter, only that
+        # card may be emitted — no fan-out to other cards in the input set.
+        if card_filter:
+            return [card_filter]
         if fanout_mode == "crawl_set" and page_card_hints:
             return sorted(page_card_hints)
         if all_input_cards:
@@ -405,6 +433,7 @@ Return ONLY the JSON object with "records".
 
     def _clean_and_fanout(records, source_url):
         cleaned = []
+        dropped_by_filter = 0
         for r in records:
             if not isinstance(r, dict):
                 continue
@@ -414,10 +443,13 @@ Return ONLY the JSON object with "records".
             explicit_card = (r.get("card_name") or "").strip()
 
             if explicit_card:
-                # LLM specified a card. Trust it. Emit a single record.
+                # LLM specified a card. Drop it if it doesn't match the filter.
+                if card_filter and not _card_matches_filter(explicit_card, card_filter):
+                    dropped_by_filter += 1
+                    continue
                 target_cards = [explicit_card]
             else:
-                # Fan out.
+                # Fan out (filter-aware via _fanout_universe_for).
                 target_cards = _fanout_universe_for(r)
 
             for tc in target_cards:
@@ -427,6 +459,8 @@ Return ONLY the JSON object with "records".
                 rec["source_url"] = source_url
                 rec["benefit_url"] = rec.get("benefit_url") or source_url
                 cleaned.append(rec)
+        if card_filter and dropped_by_filter:
+            log_fn(f"  ✂ dropped {dropped_by_filter} record(s) not matching '{card_filter}'")
         return cleaned
 
     try:
@@ -445,7 +479,7 @@ Return ONLY the JSON object with "records".
 
         if not cleaned and api_data:
             log_fn("  🔁 DOM extraction empty — retrying with API-only prompt")
-            api_prompt = f"""User's goal: {query}
+            api_prompt = f"""User's goal: {query}{filter_block}
 
 URL: {url}
 
@@ -569,7 +603,7 @@ def log(msg):
 _API_KEYWORDS = {
     "deal", "offer", "promo", "promotion", "benefit", "merchant",
     "privilege", "reward", "campaign", "cashback", "discount",
-    "card", "category", "voucher", "coupon", "partner", "listing",
+    "card", "category", "voucher", "coupon", "partner", "listing", "dining",
 }
 
 
@@ -641,7 +675,391 @@ LOAD_MORE_SELECTORS = [
     "[class*='loadmore']",
     "a:has-text('Load More')",
     "a:has-text('Load more')",
+    # aria-label fallbacks for icon-only buttons
+    "button[aria-label*='load more' i]:not([disabled])",
+    "button[aria-label*='show more' i]:not([disabled])",
+    "button[aria-label*='view more' i]:not([disabled])",
+    "button[aria-label*='more offer' i]:not([disabled])",
+    "button[aria-label*='more deal' i]:not([disabled])",
+    "a[aria-label*='load more' i]",
+    "a[aria-label*='show more' i]",
+    "a[aria-label*='view more' i]",
+    # class-name fallbacks for plus/expand patterns
+    "[class*='plus-btn']:not([disabled])",
+    "[class*='plus-button']:not([disabled])",
+    "[class*='add-more']:not([disabled])",
+    "[class*='expand-btn']:not([disabled])",
 ]
+
+
+# JS detector for icon-only "+" buttons (no readable text label).
+# Targets Mashreq-style circular orange "+" loaders at the bottom of an
+# offer grid. Clicks at most a few visible candidates per pass; the outer
+# loop in expand_initial calls this multiple times so a "+" revealed by
+# previous clicks gets clicked too.
+PLUS_BUTTON_JS = r"""
+(() => {
+  // Three discovery paths feed a single candidate pool, each candidate is
+  // walked up to its nearest clickable ancestor (handles Mashreq-style
+  // <div cursor:pointer><svg>plus</svg></div> markup that's not a <button>).
+  //   A) any visible leaf whose entire visible text is "+" / "＋"
+  //   B) any visible SVG that *looks* like a plus icon (class hint OR
+  //      structural: a centered cross of two perpendicular lines/paths)
+  //   C) any element with aria-label/title saying "load|show|view more"
+  //      OR a word-bounded "load-more"-style class
+  // Negative filters then weed out close-X, off-site links, header/nav/
+  // footer/dialog ancestors, and known CTA labels (login, apply, signin…).
+
+  const NEG_HINTS = ['close','cancel','reset','remove','delete','minus',
+    'dismiss','clear','search','login','signin','sign in','signup','sign up',
+    'register','apply','submit','enroll','subscribe','contact','locate',
+    'language','arabic','english','product','plan','tariff','calculator',
+    'compare','share','copy','download','print','help','support','faq',
+    'about','privacy','terms','cookie','consent','accept','reject'];
+  const DISALLOWED_TAGS = new Set(['HEADER','NAV','FOOTER','ASIDE','DIALOG']);
+  const DISALLOWED_ROLES = new Set(['dialog','menu','menubar','navigation',
+    'banner','contentinfo','alertdialog','tooltip']);
+  const DISALLOWED_CLS_RE = /(^|[-_\s])(navbar|nav-?bar|main-?nav|top-?nav|side-?nav|navigation|header-?nav|footer|breadcrumb|stick(y)?-?(nav|header)|modal|drawer|popup|tooltip)([-_\s]|$)/;
+  const POS_CLASS_RE = /(^|[-_\s])(load-?more|loadmore|show-?more|view-?more|see-?more|add-?more|more-?btn|more-?button|plus-?btn|plus-?button|expand-?btn|expand-?button|see-?all|view-?all)([-_\s]|$)/;
+  const POS_PHRASE_RE = /(load|show|view|see)\s+(more|all)\b|\bmore\s+(offers?|deals?|results?|items?|merchants?|partners?)\b/;
+
+  const sameOrigin = (href) => {
+    if (!href) return true;
+    if (href.startsWith('#') || href.startsWith('javascript:')) return true;
+    try {
+      const u = new URL(href, location.href);
+      return (u.origin === location.origin && u.pathname === location.pathname);
+    } catch (e) { return false; }
+  };
+
+  const isVisible = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return false;
+    const cs = window.getComputedStyle(el);
+    if (cs.visibility === 'hidden' || cs.display === 'none') return false;
+    if (parseFloat(cs.opacity || '1') < 0.1) return false;
+    return true;
+  };
+
+  // Tags that are typically *inside* a click target (icons / inline content)
+  // — never treat as the clickable host even if they inherit cursor:pointer.
+  const TIGHT_INNER_TAGS = new Set(['SVG','I','SPAN','IMG','USE','PATH',
+    'CIRCLE','LINE','RECT','POLYGON','POLYLINE','G','TEXT','EM','STRONG','B']);
+
+  // SVG elements' .className is an SVGAnimatedString, not a plain string.
+  const getClassStr = (el) => {
+    if (!el) return '';
+    const c = el.className;
+    if (typeof c === 'string') return c;
+    if (c && typeof c.baseVal === 'string') return c.baseVal;
+    if (el.getAttribute) return el.getAttribute('class') || '';
+    return '';
+  };
+
+  const isClickable = (el) => {
+    if (!el || !el.tagName) return false;
+    const tag = el.tagName.toUpperCase();
+    if (TIGHT_INNER_TAGS.has(tag)) return false;  // walk past icon wrappers
+    if (tag === 'BUTTON' || tag === 'A') return true;
+    const role = el.getAttribute && el.getAttribute('role');
+    if (role === 'button' || role === 'link') return true;
+    if (el.onclick != null) return true;
+    if (el.getAttribute && el.getAttribute('onclick')) return true;
+    if (el.hasAttribute && (el.hasAttribute('data-action') ||
+        el.hasAttribute('data-click') || el.hasAttribute('@click'))) return true;
+    try {
+      const cs = window.getComputedStyle(el);
+      if (cs.cursor === 'pointer') return true;
+    } catch (e) {}
+    return false;
+  };
+
+  const findClickableHost = (el) => {
+    let n = el;
+    for (let i = 0; i < 8 && n && n.nodeType === 1; i++) {
+      if (isClickable(n)) return n;
+      n = n.parentElement;
+    }
+    return null;
+  };
+
+  const isInDisallowedArea = (el) => {
+    let n = el;
+    for (let i = 0; i < 12 && n && n.nodeType === 1; i++) {
+      if (DISALLOWED_TAGS.has(n.tagName)) return true;
+      const role = n.getAttribute && n.getAttribute('role');
+      if (role && DISALLOWED_ROLES.has(role.toLowerCase())) return true;
+      const cls = getClassStr(n).toLowerCase();
+      const id  = (n.id || '').toLowerCase();
+      if (DISALLOWED_CLS_RE.test(cls) || DISALLOWED_CLS_RE.test(id)) return true;
+      n = n.parentElement;
+    }
+    return false;
+  };
+
+  const looksNegative = (host) => {
+    if (host.disabled) return true;
+    if (host.getAttribute && host.getAttribute('aria-disabled') === 'true') return true;
+    const txt   = (host.innerText || '').trim().toLowerCase();
+    const aria  = (host.getAttribute('aria-label') || '').toLowerCase();
+    const title = (host.getAttribute('title') || '').toLowerCase();
+    const cls   = getClassStr(host).toLowerCase();
+    // A clickable host with substantial text content (>3 chars, not just "+")
+    // is treated as a labeled CTA — match against negative hints in its text.
+    if (txt.length > 3 && txt !== 'load more' && txt !== 'show more'
+        && txt !== 'view more' && txt !== 'see more' && txt !== 'view all'
+        && !POS_PHRASE_RE.test(txt)) {
+      // not a load-more textual button — only allow via class/aria/icon paths
+      // and reject if it matches negative hints
+      const blob = txt + ' ' + cls + ' ' + aria + ' ' + title;
+      if (NEG_HINTS.some(h => blob.includes(h))) return true;
+    } else {
+      const blob = cls + ' ' + aria + ' ' + title;
+      if (NEG_HINTS.some(h => blob.includes(h))) return true;
+    }
+    return false;
+  };
+
+  const isOffsiteAnchor = (host) => {
+    if (host.tagName !== 'A') return false;
+    return !sameOrigin(host.getAttribute('href'));
+  };
+
+  const looksLikePlusSvg = (svg) => {
+    const r = svg.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8) return false;
+    const ratio = r.width / Math.max(1, r.height);
+    if (ratio < 0.55 || ratio > 1.8) return false;
+    const cls = getClassStr(svg).toLowerCase();
+    if (/(^|[-_\s])(plus|add|expand)([-_\s]|$)/.test(cls)) return true;
+    const html = (svg.outerHTML || '').toLowerCase();
+    if (html.includes('plus') || html.includes(' icon-plus') ||
+        html.includes('iconplus')) return true;
+
+    // Structural: two perpendicular line/rect children forming a cross.
+    let hasV = false, hasH = false;
+    for (const ln of svg.querySelectorAll('line')) {
+      const x1 = parseFloat(ln.getAttribute('x1') || '0');
+      const y1 = parseFloat(ln.getAttribute('y1') || '0');
+      const x2 = parseFloat(ln.getAttribute('x2') || '0');
+      const y2 = parseFloat(ln.getAttribute('y2') || '0');
+      if (Math.abs(x2 - x1) < 2 && Math.abs(y2 - y1) > 4) hasV = true;
+      if (Math.abs(y2 - y1) < 2 && Math.abs(x2 - x1) > 4) hasH = true;
+    }
+    if (hasV && hasH) return true;
+
+    // <rect> pair forming a cross
+    const rects = svg.querySelectorAll('rect');
+    if (rects.length >= 2) {
+      let h = false, v = false;
+      for (const rc of rects) {
+        const w = parseFloat(rc.getAttribute('width') || '0');
+        const hh = parseFloat(rc.getAttribute('height') || '0');
+        if (w > hh * 2) h = true;
+        if (hh > w * 2) v = true;
+      }
+      if (h && v) return true;
+    }
+
+    // Path with two perpendicular strokes:  M..H..  +  M..V..
+    const paths = svg.querySelectorAll('path');
+    let pH = false, pV = false;
+    for (const pa of paths) {
+      const d = (pa.getAttribute('d') || '').toLowerCase();
+      if (/[mM][^a-z]*[hH][^vV]*$/.test(d) || /h\d+(\s|$)/.test(d)) pH = true;
+      if (/[mM][^a-z]*[vV][^hH]*$/.test(d) || /v\d+(\s|$)/.test(d)) pV = true;
+    }
+    if (pH && pV) return true;
+    // Single path containing both H and V commands (common plus encoding)
+    for (const pa of paths) {
+      const d = (pa.getAttribute('d') || '').toLowerCase();
+      if (/h\d/.test(d) && /v\d/.test(d)) return true;
+    }
+    return false;
+  };
+
+  const candidates = new Set();
+
+  // PATH A: textual "+"
+  try {
+    const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+    let n;
+    while ((n = tw.nextNode())) {
+      const t = (n.nodeValue || '').trim();
+      if (t !== '+' && t !== '＋') continue;
+      const parent = n.parentElement;
+      if (!parent || !isVisible(parent)) continue;
+      const ptxt = (parent.innerText || '').trim();
+      if (ptxt !== '+' && ptxt !== '＋') continue;
+      const host = findClickableHost(parent);
+      if (host) candidates.add(host);
+    }
+  } catch (e) {}
+
+  // PATH B: plus-shape SVG
+  for (const svg of document.querySelectorAll('svg')) {
+    try {
+      if (!isVisible(svg)) continue;
+      if (!looksLikePlusSvg(svg)) continue;
+      const host = findClickableHost(svg);
+      if (host) candidates.add(host);
+    } catch (e) {}
+  }
+
+  // PATH C: semantic aria-label / class names
+  for (const el of document.querySelectorAll('button, [role="button"], a, [class*="more"], [class*="load"]')) {
+    try {
+      if (!isVisible(el)) continue;
+      const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      const title = (el.getAttribute('title') || '').toLowerCase();
+      const cls = getClassStr(el).toLowerCase();
+      if (POS_PHRASE_RE.test(aria) || POS_PHRASE_RE.test(title) || POS_CLASS_RE.test(cls)) {
+        const host = findClickableHost(el) || el;
+        candidates.add(host);
+      }
+    } catch (e) {}
+  }
+
+  // Click filtered candidates
+  let clicked = 0;
+  const candArr = [...candidates];
+  for (const host of candArr) {
+    if (clicked >= 3) break;
+    try {
+      if (!isVisible(host)) continue;
+      if (isInDisallowedArea(host)) continue;
+      if (isOffsiteAnchor(host)) continue;
+      if (looksNegative(host)) continue;
+      host.scrollIntoView({block: 'center'});
+      host.click();
+      clicked++;
+    } catch (e) {}
+  }
+  return clicked;
+})()
+"""
+
+
+# Discover groups of checkbox-based filters (Mashreq's Category sidebar:
+# Popular Offers / Special promotions / Dining / Hotel / Shopping / etc).
+# The chip enumerator deliberately skips containers with <input>, so
+# checkbox filters need their own discovery + toggle pass.
+CHECKBOX_FILTERS_JS = r"""
+(() => {
+  const cssPath = (el) => {
+    const parts = [];
+    let n = el;
+    while (n && n.nodeType === 1 && parts.length < 6) {
+      let s = n.tagName.toLowerCase();
+      if (n.id) { s += '#' + CSS.escape(n.id); parts.unshift(s); break; }
+      if (n.parentElement) {
+        const sib = Array.from(n.parentElement.children).filter(c => c.tagName === n.tagName);
+        if (sib.length > 1) s += ':nth-of-type(' + (sib.indexOf(n) + 1) + ')';
+      }
+      parts.unshift(s);
+      n = n.parentElement;
+    }
+    return parts.join(' > ');
+  };
+
+  const labelFor = (cb) => {
+    if (cb.id) {
+      const lbl = document.querySelector('label[for="' + CSS.escape(cb.id) + '"]');
+      if (lbl) return lbl.innerText.trim();
+    }
+    const ariaLbl = cb.getAttribute('aria-label');
+    if (ariaLbl) return ariaLbl.trim();
+    // Closest enclosing label
+    const enclosing = cb.closest('label');
+    if (enclosing) return (enclosing.innerText || '').trim();
+    // Sibling text (label rendered alongside the input)
+    let p = cb.parentElement;
+    if (p) {
+      const t = (p.innerText || '').trim();
+      if (t && t.length < 80) return t;
+    }
+    return '';
+  };
+
+  const isChecked = (cb) => {
+    if (cb.tagName === 'INPUT') return !!cb.checked;
+    const a = cb.getAttribute('aria-checked');
+    return a === 'true';
+  };
+
+  // Find every visible checkbox
+  const allBoxes = Array.from(document.querySelectorAll(
+    'input[type="checkbox"], [role="checkbox"]'
+  )).filter(cb => {
+    const r = cb.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) {
+      // hidden native checkbox styled via a sibling — still visible if its
+      // label is. Accept if it has a usable label.
+      return !!labelFor(cb);
+    }
+    return true;
+  });
+
+  if (allBoxes.length < 2) return [];
+
+  // Group by nearest common ancestor that contains 2-15 checkboxes.
+  const groups = [];
+  const seenParents = new Set();
+  for (const cb of allBoxes) {
+    let p = cb.parentElement;
+    for (let i = 0; i < 8 && p; i++) {
+      const kids = p.querySelectorAll('input[type="checkbox"], [role="checkbox"]');
+      if (kids.length >= 2 && kids.length <= 15) {
+        if (!seenParents.has(p)) {
+          seenParents.add(p);
+          const labels = [];
+          const checked = [];
+          for (const k of kids) {
+            const lbl = labelFor(k);
+            labels.push((lbl || '').slice(0, 50));
+            checked.push(isChecked(k));
+          }
+          // Try to find a group heading nearby for log clarity
+          let heading = '';
+          let h = p;
+          for (let j = 0; j < 4 && h; j++) {
+            const hd = h.querySelector(':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > [class*="title"], :scope > [class*="heading"]');
+            if (hd) { heading = (hd.innerText || '').trim().slice(0, 40); break; }
+            h = h.parentElement;
+          }
+          groups.push({path: cssPath(p), labels, checked_initial: checked, heading});
+        }
+        break;
+      }
+      p = p.parentElement;
+    }
+  }
+  return groups;
+})()
+"""
+
+
+CHECKBOX_TOGGLE_JS = r"""
+((args) => {
+  const parent = document.querySelector(args.path);
+  if (!parent) return false;
+  const kids = parent.querySelectorAll('input[type="checkbox"], [role="checkbox"]');
+  const cb = kids[args.idx];
+  if (!cb) return false;
+  // Prefer clicking the associated label (works around hidden-input styling)
+  let target = cb;
+  if (cb.id) {
+    const lbl = document.querySelector('label[for="' + CSS.escape(cb.id) + '"]');
+    if (lbl) target = lbl;
+  } else if (cb.closest('label')) {
+    target = cb.closest('label');
+  }
+  try { target.scrollIntoView({block: 'center'}); } catch (e) {}
+  target.click();
+  return true;
+})
+"""
 
 
 async def expand_initial(page, log_fn=log):
@@ -655,6 +1073,7 @@ async def expand_initial(page, log_fn=log):
     infinite-scroll page whose 'pagination' is already consumed), else False.
     """
     load_more_clicked = False
+    plus_total = 0
     ph, stale = 0, 0
     for _ in range(CONFIG["scroll_rounds"]):
         try:
@@ -675,6 +1094,27 @@ async def expand_initial(page, log_fn=log):
                         pass
             except Exception:
                 pass
+
+        # Icon-only "+" / plus-style loaders (e.g. Mashreq offers grid).
+        # Guard: if a click navigates us off the offers page, go back so
+        # extraction still has content to work with.
+        try:
+            url_before = page.url
+            n_plus = await page.evaluate(PLUS_BUTTON_JS)
+            if isinstance(n_plus, int) and n_plus > 0:
+                await page.wait_for_timeout(900)
+                if page.url != url_before:
+                    log_fn(f"  ↩ plus-click navigated away ({page.url[:60]}) — going back")
+                    try:
+                        await page.go_back(wait_until="domcontentloaded",
+                                           timeout=CONFIG["page_timeout"])
+                    except Exception:
+                        pass
+                else:
+                    plus_total += n_plus
+                    load_more_clicked = True
+        except Exception:
+            pass
 
         try:
             h = await page.evaluate("document.body.scrollHeight")
@@ -717,6 +1157,8 @@ async def expand_initial(page, log_fn=log):
                 continue
     if clicks:
         log_fn(f"  🔽 opened {clicks} accordions/toggles")
+    if plus_total:
+        log_fn(f"  ➕ clicked {plus_total} '+'/load-more icon button(s)")
     if load_more_clicked:
         log_fn("  ♾️ 'Load More' clicked — treating as infinite-scroll page")
     return load_more_clicked
@@ -1371,15 +1813,128 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
     return out
 
 
+async def _discover_checkbox_groups(page):
+    try:
+        return await page.evaluate(CHECKBOX_FILTERS_JS) or []
+    except Exception:
+        return []
+
+
+async def _toggle_checkbox(page, group_path, cb_idx):
+    try:
+        return bool(await page.evaluate(CHECKBOX_TOGGLE_JS,
+                                        {"path": group_path, "idx": cb_idx}))
+    except Exception:
+        return False
+
+
+async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_fn):
+    """
+    For sites whose filters are <input type="checkbox"> sidebars (Mashreq
+    Category sidebar — Dining / Hotel / Shopping / etc):
+      1. Re-navigate to start_url (clean state).
+      2. Uncheck any pre-selected boxes in the group (so each iteration tests
+         that ONE filter in isolation — otherwise pre-checked 'Dining' would
+         AND-combine with our pick).
+      3. Click the target checkbox, settle on a new fingerprint.
+      4. Run URL-paging under the filtered state to harvest any new pages.
+    """
+    groups = await _discover_checkbox_groups(page)
+    if not groups:
+        return []
+    total = sum(len(g.get("labels", [])) for g in groups)
+    log_fn(f"  ☑ checkbox filter groups: {len(groups)} ({total} boxes)")
+
+    out = []
+    cap = CONFIG["max_filter_chips"]
+    tried = 0
+    silent_log = lambda _m: None  # noqa: E731
+
+    for gi, g in enumerate(groups):
+        heading = g.get("heading") or f"group{gi}"
+        labels = g.get("labels", [])
+        initial_checked = g.get("checked_initial", [])
+        for li, label in enumerate(labels):
+            if tried >= cap:
+                log_fn(f"  ⏹ checkbox sweep cap reached ({cap})")
+                return out
+            tried += 1
+            # Skip empty/meaningless labels (often "All categories" toggle)
+            lbl_l = (label or "").strip().lower()
+            if not lbl_l:
+                continue
+
+            try:
+                await page.goto(start_url, wait_until="domcontentloaded",
+                                timeout=CONFIG["page_timeout"])
+                await expand_initial(page, log_fn=silent_log)
+                base_html = await page.content()
+                base_fp = structural_fingerprint(base_html)
+            except Exception as e:
+                log_fn(f"  ⚠ checkbox re-nav failed: {e}")
+                continue
+
+            # Re-discover the group on the freshly loaded page (DOM may have
+            # been re-rendered after expand_initial scrolls).
+            try:
+                fresh = await _discover_checkbox_groups(page)
+            except Exception:
+                fresh = []
+            target = next((fg for fg in fresh
+                           if fg.get("heading") == g.get("heading")
+                           and len(fg.get("labels", [])) == len(labels)), None)
+            if not target:
+                continue
+            path = target["path"]
+            cur_checked = target.get("checked_initial", [])
+
+            # Uncheck every currently-checked box in this group so we test
+            # the target filter in isolation.
+            for i, was in enumerate(cur_checked):
+                if was and i != li:
+                    await _toggle_checkbox(page, path, i)
+                    await page.wait_for_timeout(150)
+
+            # Toggle target ON (or skip if it's already the only one checked)
+            if not cur_checked or not cur_checked[li]:
+                if not await _toggle_checkbox(page, path, li):
+                    continue
+            await page.wait_for_timeout(250)
+
+            html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
+            if not changed or fp in seen_fps:
+                continue
+            seen_fps.add(fp)
+            out.append((page.url, html))
+            log_fn(f"  ☑ checkbox [{heading}/{li}] '{label[:30]}' → new view")
+
+            # Paginate under this checked state
+            sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
+            for su, sh in sub_url[1:]:
+                sfp = structural_fingerprint(sh)
+                if sfp not in seen_fps:
+                    seen_fps.add(sfp)
+                    out.append((su, sh))
+            if len(sub_url) == 1:
+                sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
+                for su, sh in sub_click[1:]:
+                    sfp = structural_fingerprint(sh)
+                    if sfp not in seen_fps:
+                        seen_fps.add(sfp)
+                        out.append((su, sh))
+    return out
+
+
 async def paginate_and_collect_html(page, start_url, log_fn=log):
     """
     Public entry point. Runs (in order):
-      1. expand_initial — infinite scroll, Load-More, accordions.
+      1. expand_initial — infinite scroll, Load-More, accordions, "+" loaders.
       2. URL-param paging.
       3. click-paging (rel=next / arrow / numbered with active marker).
       4. Fingerprint-driven numbered-page sweep (SPAs without aria-current).
       5. Last-ditch ?page=2 URL guess.
-      6. Filter enumeration — clicks each filter chip and paginates under it.
+      6. Chip-filter enumeration (button/anchor filter groups).
+      7. Checkbox-filter enumeration (sidebar Category / Type checkboxes).
 
     All strategies dedupe by structural fingerprint, so a site that paginates
     or filters without changing its URL still produces multiple distinct
@@ -1451,6 +2006,14 @@ async def paginate_and_collect_html(page, start_url, log_fn=log):
             all_pages.extend(filter_pages)
         except Exception as e:
             log_fn(f"  ⚠ filter enumeration failed: {e}")
+
+        try:
+            cb_pages = await _enumerate_checkbox_filters(
+                page, start_url, start_fp, seen_fps, log_fn,
+            )
+            all_pages.extend(cb_pages)
+        except Exception as e:
+            log_fn(f"  ⚠ checkbox enumeration failed: {e}")
 
     log_fn(f"  ✓ collected {len(all_pages)} distinct page snapshot(s)")
     return all_pages
@@ -1700,12 +2263,13 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
 
 class Hydrator:
     def __init__(self, urls, query, url_to_cards,
-                 all_input_cards, fanout_mode):
+                 all_input_cards, fanout_mode, card_filter=""):
         self.urls = urls
         self.query = query
         self.url_to_cards = url_to_cards      # norm_url -> [card_name,...]
         self.all_input_cards = all_input_cards  # set of every card in the input
         self.fanout_mode = fanout_mode        # "all_input" | "crawl_set"
+        self.card_filter = card_filter        # if set, only emit deals for this card
         self.queue = asyncio.Queue()
         self.rlock = asyncio.Lock()
         self.count = 0
@@ -1765,7 +2329,7 @@ class Hydrator:
                     records = await asyncio.to_thread(
                         extract_with_llm, page_url, snap, self.query,
                         page_card_hints, self.all_input_cards,
-                        self.fanout_mode, log
+                        self.fanout_mode, log, self.card_filter
                     )
                     all_records.extend(records)
 
@@ -1846,6 +2410,13 @@ async def main():
                          "'all_input' (default) = emit one record per card in "
                          "the input list; 'crawl_set' = only cards whose BFS "
                          "path actually reached that URL.")
+    ap.add_argument("--card-filter", default="",
+                    help="If set, only extract deals for this specific card "
+                         "(case-insensitive substring match). The LLM is "
+                         "instructed to skip deals tied to other cards, and "
+                         "any leaked records are dropped in post-processing. "
+                         "Universal/un-gated deals are kept and tagged with "
+                         "this card name.")
     args = ap.parse_args()
 
     CONFIG["max_pagination_pages"] = args.max_pagination
@@ -1876,6 +2447,8 @@ async def main():
     log(f"Seeds: {seeds}")
     log(f"Input card universe ({len(all_input_cards)}): {sorted(all_input_cards)}")
     log(f"Fan-out mode: {args.fanout_mode}")
+    if args.card_filter:
+        log(f"🎯 Card filter active: only deals for '{args.card_filter}' will be saved")
 
     # --- STAGE 1 ---
     if not args.skip_crawl:
@@ -1910,7 +2483,8 @@ async def main():
         log(f"Extractor:  {CONFIG['extractor_model']}")
 
         hyd = Hydrator(final, args.query, url_to_cards,
-                       all_input_cards, args.fanout_mode)
+                       all_input_cards, args.fanout_mode,
+                       card_filter=args.card_filter)
         await hyd.run()
         log(f"✓ Stage 2 done. {hyd.count} unique records → {CONFIG['output_file']}")
 
