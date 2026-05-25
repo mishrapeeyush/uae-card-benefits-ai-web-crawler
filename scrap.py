@@ -105,6 +105,14 @@ CONFIG = {
     "max_filter_chips":            60,     # hard cap on chips clicked per page
     "max_numbered_sweep":          1000,   # iteration cap for elided-pager walk
 
+    # Load-more loop: keep clicking '+' / Load-More until body text stops
+    # growing. Mashreq offers grid needs ~15+ clicks to reveal all cards.
+    "max_load_more_iterations":    40,
+    "load_more_wait_ms":           900,
+    "load_more_growth_tolerance":  100,    # body.innerText delta to count as "grew"
+
+    "snapshot_text_cap":           50000,
+
     "router_model":         "grok-4-1-fast-reasoning",
     "router_batch_size":    25,
     "extractor_model":      "grok-4.20-reasoning",
@@ -393,7 +401,7 @@ URL: {url}
 Page title: {snapshot.get('title', '')}
 
 Main text (from DOM):
-{snapshot.get('text', '')[:10000]}
+{snapshot.get('text', '')[:CONFIG.get('snapshot_text_cap', 50000)]}
 
 Headings:
 {json.dumps(snapshot.get('headings', [])[:30], ensure_ascii=False)}
@@ -1062,47 +1070,52 @@ CHECKBOX_TOGGLE_JS = r"""
 """
 
 
-async def expand_initial(page, log_fn=log):
+async def click_load_more_until_settled(page, log_fn=log):
     """
-    Initial-landing expansion: infinite-scroll, Load-More clicking, accordion
-    opening. ONLY use on first page load. After pagination, use
-    settle_after_pagination() instead so we don't accidentally trigger more
-    infinite-scroll on the freshly paginated page.
+    Repeatedly click '+' / Load-More buttons until body.innerText.length
+    stops growing. Used by expand_initial on first page load AND by the
+    filter / checkbox enumerators after each filter change (because SPAs
+    like Mashreq keep the same URL when categories are toggled, and the
+    "+" button reappears under each filtered view — we have to exhaust it
+    again to harvest all per-category offers).
 
-    Returns: True if we clicked a Load-More button (meaning this is an
-    infinite-scroll page whose 'pagination' is already consumed), else False.
+    Returns total number of clicks made.
     """
-    load_more_clicked = False
-    plus_total = 0
-    ph, stale = 0, 0
-    for _ in range(CONFIG["scroll_rounds"]):
-        try:
-            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        except Exception:
-            break
-        await page.wait_for_timeout(600)
+    max_iter   = CONFIG.get("max_load_more_iterations", 40)
+    wait_ms    = CONFIG.get("load_more_wait_ms", 900)
+    growth_tol = CONFIG.get("load_more_growth_tolerance", 100)
 
+    try:
+        last_len = await page.evaluate("document.body.innerText.length") or 0
+    except Exception:
+        return 0
+
+    total_clicks = 0
+    no_growth = 0
+
+    for it in range(max_iter):
+        clicked = 0
+
+        # CSS-selector pass.
         for sel in LOAD_MORE_SELECTORS:
             try:
-                for btn in await page.query_selector_all(sel):
-                    try:
-                        if await btn.is_visible():
-                            await btn.click(timeout=1500)
-                            load_more_clicked = True
-                            await page.wait_for_timeout(700)
-                    except Exception:
-                        pass
+                btns = await page.query_selector_all(sel)
             except Exception:
-                pass
+                continue
+            for btn in btns:
+                try:
+                    if await btn.is_visible():
+                        await btn.scroll_into_view_if_needed(timeout=500)
+                        await btn.click(timeout=1500)
+                        clicked += 1
+                except Exception:
+                    pass
 
-        # Icon-only "+" / plus-style loaders (e.g. Mashreq offers grid).
-        # Guard: if a click navigates us off the offers page, go back so
-        # extraction still has content to work with.
+        # JS plus-detector pass.
         try:
             url_before = page.url
             n_plus = await page.evaluate(PLUS_BUTTON_JS)
             if isinstance(n_plus, int) and n_plus > 0:
-                await page.wait_for_timeout(900)
                 if page.url != url_before:
                     log_fn(f"  ↩ plus-click navigated away ({page.url[:60]}) — going back")
                     try:
@@ -1110,12 +1123,70 @@ async def expand_initial(page, log_fn=log):
                                            timeout=CONFIG["page_timeout"])
                     except Exception:
                         pass
-                else:
-                    plus_total += n_plus
-                    load_more_clicked = True
+                    break
+                clicked += n_plus
         except Exception:
             pass
 
+        if clicked == 0:
+            break
+        total_clicks += clicked
+
+        await page.wait_for_timeout(wait_ms)
+        try:
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        except Exception:
+            pass
+        await page.wait_for_timeout(300)
+
+        try:
+            cur_len = await page.evaluate("document.body.innerText.length") or 0
+        except Exception:
+            break
+
+        if cur_len <= last_len + growth_tol:
+            no_growth += 1
+            if no_growth >= 2:
+                if total_clicks:
+                    log_fn(f"  ➕ load-more loop done after {it + 1} rounds, "
+                           f"no growth ({last_len} chars)")
+                break
+        else:
+            no_growth = 0
+        last_len = cur_len
+    else:
+        log_fn(f"  ➕ load-more loop hit max_iter={max_iter} (still growing "
+               f"@ {last_len} chars)")
+
+    return total_clicks
+
+
+async def expand_initial(page, log_fn=log):
+    """
+    Initial-landing expansion: three phases.
+      1. Lazy-scroll: scroll to bottom up to scroll_rounds times so
+         infinite-scroll feeds fire.
+      2. Load-more loop: repeatedly click '+' / Load-More buttons until
+         body.innerText stops growing. Capped by max_load_more_iterations
+         and bails when N consecutive clicks produce no growth — so a grid
+         with 200 cards behind 20 '+' clicks gets all of them, but we don't
+         loop forever on a page where nothing is loading.
+      3. Accordions / View-Details toggles.
+
+    Returns True if any Load-More-ish thing was clicked (so the caller
+    knows not to also chase URL-pagination on the same page).
+    """
+    load_more_clicked = False
+    plus_total = 0
+
+    # ---- PHASE 1: lazy-scroll ----
+    ph, stale = 0, 0
+    for _ in range(CONFIG["scroll_rounds"]):
+        try:
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        except Exception:
+            break
+        await page.wait_for_timeout(500)
         try:
             h = await page.evaluate("document.body.scrollHeight")
         except Exception:
@@ -1128,6 +1199,13 @@ async def expand_initial(page, log_fn=log):
             stale = 0
         ph = h
 
+    # ---- PHASE 2: load-more loop driven by text-length growth ----
+    n_plus = await click_load_more_until_settled(page, log_fn)
+    if n_plus > 0:
+        load_more_clicked = True
+        plus_total += n_plus
+
+    # ---- PHASE 3: accordions ----
     clicks, cap = 0, CONFIG["max_accordion_clicks"]
     seen_handles = set()
     for sel in ACCORDION_SELECTORS:
@@ -1790,9 +1868,25 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
             html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
             if not changed or fp in seen_fps:
                 continue
+
+            # SPA edge case: filter chip click doesn't change URL but
+            # may reveal a "+" loader under the new filtered state. Click
+            # it until the grid stops growing, so per-filter offers aren't
+            # truncated.
+            n_extra = await click_load_more_until_settled(page, log_fn=silent_log)
+            if n_extra:
+                try:
+                    html = await page.content()
+                    fp = structural_fingerprint(html)
+                except Exception:
+                    pass
+                if fp in seen_fps:
+                    continue
+
             seen_fps.add(fp)
             out.append((page.url, html))
-            log_fn(f"  🎛 filter [{gi}.{li}] '{label[:30]}' → new view")
+            log_fn(f"  🎛 filter [{gi}.{li}] '{label[:30]}' → new view"
+                   + (f" (+{n_extra} load-more)" if n_extra else ""))
 
             # Paginate under this filtered state.
             sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
@@ -1904,9 +1998,25 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
             html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
             if not changed or fp in seen_fps:
                 continue
+
+            # SPA edge case: category toggle didn't change the URL but
+            # the filtered view has its own "+" loader. Exhaust it so the
+            # 6 dining cards that turn into 80 dining cards all get
+            # captured under this checkbox snapshot.
+            n_extra = await click_load_more_until_settled(page, log_fn=silent_log)
+            if n_extra:
+                try:
+                    html = await page.content()
+                    fp = structural_fingerprint(html)
+                except Exception:
+                    pass
+                if fp in seen_fps:
+                    continue
+
             seen_fps.add(fp)
             out.append((page.url, html))
-            log_fn(f"  ☑ checkbox [{heading}/{li}] '{label[:30]}' → new view")
+            log_fn(f"  ☑ checkbox [{heading}/{li}] '{label[:30]}' → new view"
+                   + (f" (+{n_extra} load-more)" if n_extra else ""))
 
             # Paginate under this checked state
             sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
@@ -2081,7 +2191,7 @@ def build_page_snapshot(soup, url):
 
     return {
         "title": title,
-        "text": text[:14000],
+        "text": text[:CONFIG.get("snapshot_text_cap", 50000)],
         "headings": headings,
         "images": images,
         "cta_links": cta,
