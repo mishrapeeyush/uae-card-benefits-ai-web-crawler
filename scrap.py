@@ -392,7 +392,8 @@ def _card_matches_filter(card_name, card_filter):
 
 def extract_with_llm(url, snapshot, query,
                      page_card_hints, all_input_cards, fanout_mode,
-                     log_fn, card_filter=""):
+                     log_fn, card_filter="",
+                     program_name="", tier=""):
     """
     Hybrid extraction: DOM text + intercepted API data + card context.
 
@@ -426,7 +427,50 @@ STRICT CARD FILTER — return ONLY deals for: "{card_filter}"
   • If unsure, prefer to INCLUDE rather than drop. Python will re-filter.
 """
 
-    prompt = f"""User's goal: {query}{filter_block}
+    loyalty_block = ""
+    if tier or program_name:
+        prog_part = f' (program: "{program_name}")' if program_name else ""
+        tier_part = f' at tier "{tier}"' if tier else ""
+        # Inclusive hierarchy: ask the LLM to KEEP lower-tier benefits and
+        # drop only strictly higher-tier ones. The page-level reasoning is
+        # cleaner inside the LLM than in regex post-processing.
+        if tier:
+            loyalty_block = f"""
+
+LOYALTY PROGRAM CONTEXT{prog_part}:
+This card is a member of the "{tier}" tier{f' in the "{program_name}" program' if program_name else ''}.
+
+STRICT TIER FILTER — return ONLY benefits that a "{tier}"-tier holder receives:
+  • INCLUDE if explicitly named for "{tier}" tier (exact or abbreviated).
+  • INCLUDE if universal / un-tiered (no tier gating on the page) — these
+    apply to every member of {f'"{program_name}"' if program_name else 'the program'}.
+  • INCLUDE if explicitly named for a LOWER tier than "{tier}".
+    Tier hierarchies are inclusive — a "{tier}" member also receives every
+    benefit listed for tiers BELOW them.
+    Common orderings (lowest → highest):
+      Classic / Standard / Silver / Blue   <  Gold   <  Platinum   <  Signature / World / Infinite
+      Tier 1 < Tier 2 < Tier 3 ...
+      Basic < Preferred < Premium < Exclusive
+    If the tier names on this page don't match the common orderings, use
+    your judgment based on the order they're listed on the page (left→right
+    or top→bottom is almost always lowest → highest).
+  • SKIP if the benefit is explicitly restricted to a HIGHER tier than
+    "{tier}" (e.g. asking for Silver, skip benefits labeled "Gold only" /
+    "Platinum members" / "Top tier").
+  • If you cannot tell which tier a benefit belongs to, INCLUDE it
+    (universal treatment) — Python will not re-drop these.
+"""
+        else:
+            # program_name only — no filtering, just disambiguation context
+            loyalty_block = f"""
+
+LOYALTY PROGRAM CONTEXT:
+This card is part of the "{program_name}" loyalty program. Use this
+to disambiguate the card from similarly-named cards on the page. No tier
+filtering — return every benefit available to the program.
+"""
+
+    prompt = f"""User's goal: {query}{filter_block}{loyalty_block}
 
 URL: {url}
 
@@ -521,7 +565,7 @@ Return ONLY the JSON object with "records".
 
         if not cleaned and api_data:
             log_fn("  🔁 DOM extraction empty — retrying with API-only prompt")
-            api_prompt = f"""User's goal: {query}{filter_block}
+            api_prompt = f"""User's goal: {query}{filter_block}{loyalty_block}
 
 URL: {url}
 
@@ -2412,13 +2456,16 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
 
 class Hydrator:
     def __init__(self, urls, query, url_to_cards,
-                 all_input_cards, fanout_mode, card_filter=""):
+                 all_input_cards, fanout_mode, card_filter="",
+                 program_name="", tier=""):
         self.urls = urls
         self.query = query
         self.url_to_cards = url_to_cards      # norm_url -> [card_name,...]
         self.all_input_cards = all_input_cards  # set of every card in the input
         self.fanout_mode = fanout_mode        # "all_input" | "crawl_set"
         self.card_filter = card_filter        # if set, only emit deals for this card
+        self.program_name = program_name      # loyalty program ("U by Emaar", ...)
+        self.tier = tier                      # tier within the program ("Silver", ...)
         self.queue = asyncio.Queue()
         self.rlock = asyncio.Lock()
         self.count = 0
@@ -2478,7 +2525,8 @@ class Hydrator:
                     records = await asyncio.to_thread(
                         extract_with_llm, page_url, snap, self.query,
                         page_card_hints, self.all_input_cards,
-                        self.fanout_mode, log, self.card_filter
+                        self.fanout_mode, log, self.card_filter,
+                        self.program_name, self.tier,
                     )
                     all_records.extend(records)
 
@@ -2544,6 +2592,7 @@ def _load_seeds(args):
 async def run_scrape(*, seeds, query, output_dir=None,
                      max_iterations=3, max_pagination=None,
                      fanout_mode="all_input", card_filter="",
+                     program_name="", tier="",
                      headless=True, skip_crawl=False, skip_hydrate=False):
     """
     Programmatic entry point — used by both the CLI and the API.
@@ -2590,6 +2639,9 @@ async def run_scrape(*, seeds, query, output_dir=None,
         log(f"Fan-out:      {fanout_mode}")
         if card_filter:
             log(f"🎯 Card filter active: only deals for '{card_filter}' will be saved")
+        if program_name or tier:
+            log(f"🏷 Loyalty context: program='{program_name}' tier='{tier}'"
+                + (" (inclusive lower tiers)" if tier else ""))
 
         # ---- STAGE 1 ----
         if not skip_crawl:
@@ -2619,7 +2671,8 @@ async def run_scrape(*, seeds, query, output_dir=None,
             log(f"URLs:       {len(final_urls)}")
             hyd = Hydrator(final_urls, query, url_to_cards,
                            all_input_cards, fanout_mode,
-                           card_filter=card_filter)
+                           card_filter=card_filter,
+                           program_name=program_name, tier=tier)
             await hyd.run()
             log(f"✓ Stage 2 done. {hyd.count} records → {out_path('output_file')}")
 
@@ -2718,6 +2771,16 @@ async def main():
                          "any leaked records are dropped in post-processing. "
                          "Universal/un-gated deals are kept and tagged with "
                          "this card name.")
+    ap.add_argument("--program-name", default="",
+                    help="Loyalty program name (e.g. 'U by Emaar'). Used as "
+                         "context for the LLM and combined with --tier for "
+                         "tier-aware extraction.")
+    ap.add_argument("--tier", default="",
+                    help="Tier within the loyalty program (e.g. 'Silver', "
+                         "'Gold'). When set, the LLM returns benefits "
+                         "applicable to this tier and lower tiers "
+                         "(inclusive hierarchy); strictly higher-tier "
+                         "benefits are dropped.")
     args = ap.parse_args()
 
     CONFIG["max_pagination_pages"] = args.max_pagination
@@ -2738,6 +2801,8 @@ async def main():
         max_iterations=args.max_iterations,
         fanout_mode=args.fanout_mode,
         card_filter=args.card_filter,
+        program_name=args.program_name,
+        tier=args.tier,
         skip_crawl=args.skip_crawl,
         skip_hydrate=args.skip_hydrate,
     )

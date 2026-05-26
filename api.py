@@ -54,6 +54,17 @@ class ScrapeRequest(BaseModel):
     query: str = Field("credit card benefits and offers",
                        description="Description of what to look for (steers the LLM).")
 
+    # Optional — loyalty program context. When tier is set, the extractor
+    # returns benefits applicable to that tier and lower tiers (inclusive
+    # hierarchy), and skips strictly higher-tier benefits.
+    program_name: str = Field("", description="Loyalty program name (e.g. 'U by Emaar'). "
+                                              "Used as LLM context to disambiguate similarly-"
+                                              "named cards on the same page.")
+    tier: str = Field("", description="Tier within the loyalty program (e.g. 'Silver'). "
+                                      "When set, returns benefits for this tier and any "
+                                      "lower tiers (inclusive). Strictly higher-tier "
+                                      "benefits are dropped.")
+
     # Optional — Benefits metadata
     scrape_type: str = Field("auto", description="Stamped on every output record.")
     valid_from:  int = Field(0, description="Epoch ms; stamped on every output record.")
@@ -129,6 +140,8 @@ async def scrape(req: ScrapeRequest) -> Any:
             max_iterations = req.max_iterations,
             fanout_mode    = req.fanout_mode,
             card_filter    = req.card_filter,
+            program_name   = req.program_name,
+            tier           = req.tier,
             headless       = req.headless,
         )
 
