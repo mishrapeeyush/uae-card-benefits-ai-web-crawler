@@ -1,0 +1,52 @@
+# Python build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.pytest_cache/
+
+# Virtual envs — must be rebuilt inside the image
+.venv/
+venv/
+env/
+.tox/
+
+# Local secrets — passed at runtime via --env-file, never baked in
+.env
+.env.*
+!.env.example
+
+# Scrape artifacts that get regenerated per-run
+output.json
+output.partial.json
+output.partial.log
+run.log
+urls_leaf.json
+urls_branch.json
+urls_cards_map.json
+urls_leaf_only.json
+
+# Test / debug scripts that aren't needed at runtime
+_test_*.py
+_debug_*.py
+test/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# VCS / docs
+.git/
+.gitignore
+.gitattributes
+README.md
+*.md
+
+# Docker itself
+Dockerfile
+.dockerignore
+docker-compose.yml
+docker-compose.*.yml
