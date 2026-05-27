@@ -1,0 +1,53 @@
+# Local development / single-host deployment via Docker Compose.
+#
+# Usage:
+#   docker compose up --build       # foreground, see logs
+#   docker compose up -d --build    # detached
+#   docker compose down             # stop + remove
+#
+# Make sure .env exists in this directory with XAI_API_KEY and (optional)
+# SERPER_API_KEY before bringing the stack up — compose mounts it as-is.
+
+services:
+  scraper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: card-benefits-scraper
+    image: card-benefits-scraper:latest
+
+    # Host:container — change the left side if 8000 is taken locally.
+    ports:
+      - "8000:8000"
+
+    # Secrets — never baked into the image.
+    env_file:
+      - .env
+
+    # Long-running scrapes use the host's IPv4 outbound. No special
+    # network config needed.
+    restart: unless-stopped
+
+    # Resource hints. Tune to your host. Playwright with 12 parallel
+    # tabs comfortably fits in 2 GB; bump to 4 GB if you raise the
+    # tab count or run on a high-traffic instance.
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 1G
+
+    # Container has its own /tmp so we don't pollute the host with
+    # per-job artifact dirs. The Hydrator's cleanup logic deletes them
+    # on response anyway.
+    tmpfs:
+      - /tmp:size=2g
+
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/healthz', timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
