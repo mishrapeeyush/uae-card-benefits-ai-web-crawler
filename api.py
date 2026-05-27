@@ -78,6 +78,17 @@ class ScrapeRequest(BaseModel):
                                          "deals whose page doesn't name a card.")
     headless: bool = Field(True, description="Run browser headless (set false to debug).")
 
+    # Optional — Serper enrichment (geo + missing merchant image)
+    enrich_serper: bool = Field(True,
+                                description="Run post-hydration Serper enrichment "
+                                            "(Places for lat/long, Images for missing "
+                                            "merchant_image_url). Requires SERPER_API_KEY "
+                                            "env var or serper_api_key on this request.")
+    serper_api_key: str = Field("",
+                                description="Per-request override for the Serper API key. "
+                                            "If empty, falls back to SERPER_API_KEY env var. "
+                                            "If neither is set, enrichment is silently skipped.")
+
     # Lifecycle
     keep_artifacts: bool = Field(False,
                                  description="If true, leave the per-job temp dir on disk "
@@ -156,6 +167,8 @@ async def scrape(req: ScrapeRequest) -> Any:
             program_name   = req.program_name,
             tier           = req.tier,
             hydration_opts = hydration_opts,
+            enrich_serper  = req.enrich_serper,
+            serper_api_key = req.serper_api_key,
             headless       = req.headless,
         )
 

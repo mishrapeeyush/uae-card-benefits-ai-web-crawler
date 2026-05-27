@@ -268,7 +268,14 @@ Fields:
                   card whose visual section contains this benefit. Leave
                   "" if truly unknown.
 - title:          max 8 words, user-facing headline
-- merchant_name:  name of the merchant/brand offering the benefit
+- merchant_name:  name of the merchant/brand offering the benefit.
+                  ALWAYS REQUIRED — never leave empty. If the page is a
+                  generic listing without an explicit merchant, infer the
+                  merchant from the title (e.g. title "Dine at Carluccio's"
+                  → merchant_name "Carluccio's"). If the benefit is the
+                  bank/program itself (e.g. "Refer a friend" or "Welcome
+                  bonus"), use the bank/program name (e.g. "Mashreq",
+                  "U by Emaar"). Never return "".
 - benefit_type:   ONE of: discount | cashback | points | miles | lounge_access |
                           complimentary | insurance | fee_waiver | installment | other
 - category:       ONE of: flights | hotels | food | fuel | fashion | others
@@ -2752,6 +2759,7 @@ async def run_scrape(*, seeds, query, output_dir=None,
                      fanout_mode="all_input", card_filter="",
                      program_name="", tier="",
                      hydration_opts=None,
+                     enrich_serper=True, serper_api_key=None,
                      headless=True, skip_crawl=False, skip_hydrate=False):
     """
     Programmatic entry point — used by both the CLI and the API.
@@ -2855,6 +2863,28 @@ async def run_scrape(*, seeds, query, output_dir=None,
         out_file = output_dir / CONFIG["output_file"]
         records = json.loads(out_file.read_text()) if out_file.exists() else []
 
+        # ---- STAGE 3: Serper enrichment (geo + image backfill) ----
+        # Only runs when hydration_opts was provided (i.e. records are in
+        # the Benefits-shaped format with merchant / merchant_image_url /
+        # benefit_latitude / benefit_longitude fields) AND the caller
+        # didn't disable it AND we have an API key.
+        if enrich_serper and hydration_opts and records:
+            import serper as _serper
+            api_key = (serper_api_key or _serper.get_api_key())
+            if api_key:
+                log(f"\n{'=' * 60}\nSTAGE 3: SERPER ENRICHMENT\n{'=' * 60}")
+                records = await _serper.enrich_records(
+                    records, api_key=api_key, log_fn=log,
+                )
+                # Persist enriched records back to disk so the on-disk
+                # file matches what the API returns.
+                out_file.write_text(
+                    json.dumps(records, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            else:
+                log("  ⏭ Serper enrichment skipped (SERPER_API_KEY not set)")
+
         elapsed = time.time() - t0
         cost_hi = (job_stats["in_tokens"] * 3.0 + job_stats["out_tokens"] * 15.0) / 1_000_000
         cost_lo = (job_stats["in_tokens"] * 0.2 + job_stats["out_tokens"] * 0.5) / 1_000_000
@@ -2879,6 +2909,45 @@ async def run_scrape(*, seeds, query, output_dir=None,
             pass
 
 
+def _derive_merchant(r):
+    """
+    Always return a non-empty merchant string. Fallback chain:
+      1. r["merchant_name"]  — what the LLM extracted (the common case)
+      2. cleaned r["title"]  — strip offer-y leaders ("Dine at X" → "X")
+         using the same clean_title() Serper uses
+      3. r["source_url"] hostname — last-resort, e.g. ubyemaar.com → Ubyemaar
+      4. "Unknown" — never return ""
+    """
+    m = (r.get("merchant_name") or "").strip()
+    if m:
+        return m
+
+    title = (r.get("title") or "").strip()
+    if title:
+        try:
+            from serper import clean_title
+            cleaned = clean_title(title).strip()
+            if cleaned:
+                return cleaned
+        except Exception:
+            pass
+        # serper unavailable — at least return the raw title
+        return title
+
+    src = (r.get("source_url") or "").strip()
+    if src:
+        try:
+            from urllib.parse import urlparse
+            host = urlparse(src).netloc.lower().replace("www.", "")
+            short = host.split(".")[0]
+            if short:
+                return short.capitalize()
+        except Exception:
+            pass
+
+    return "Unknown"
+
+
 def _hydrate_one(r, *, card_id, bank_id, scrape_type, valid_from, valid_until, now_ms):
     """Map ONE raw extractor record to the Benefits Go-struct shape.
 
@@ -2893,7 +2962,7 @@ def _hydrate_one(r, *, card_id, bank_id, scrape_type, valid_from, valid_until, n
     return {
         "card_id":            card_id,
         "title":              r.get("title", "") or "",
-        "merchant":           r.get("merchant_name", "") or "",
+        "merchant":           _derive_merchant(r),
         "merchant_image_url": r.get("image_url", "") or "",
         "benefit_type":       r.get("benefit_type", "") or "",
         "category":           r.get("category", "") or "",
@@ -2968,6 +3037,9 @@ async def main():
                          "applicable to this tier and lower tiers "
                          "(inclusive hierarchy); strictly higher-tier "
                          "benefits are dropped.")
+    ap.add_argument("--no-enrich", action="store_true",
+                    help="Skip the post-hydration Serper enrichment step "
+                         "(geo + missing image backfill).")
     args = ap.parse_args()
 
     CONFIG["max_pagination_pages"] = args.max_pagination
@@ -2990,6 +3062,7 @@ async def main():
         card_filter=args.card_filter,
         program_name=args.program_name,
         tier=args.tier,
+        enrich_serper=not args.no_enrich,
         skip_crawl=args.skip_crawl,
         skip_hydrate=args.skip_hydrate,
     )
