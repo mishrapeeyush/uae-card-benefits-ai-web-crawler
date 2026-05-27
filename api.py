@@ -131,9 +131,22 @@ async def scrape(req: ScrapeRequest) -> Any:
         # Best-effort warning, not an error — the global value still applies.
         pass
 
+    # Hydration options — passed straight through to the Hydrator so each
+    # record is written to output.json in the final Benefits-shaped format
+    # (merchant_image_url, benefits_url, card_id, bank_id, timestamps, …).
+    # No separate post-hydration pass.
+    hydration_opts = dict(
+        card_id     = req.card_id,
+        bank_id     = req.bank_id,
+        scrape_type = req.scrape_type,
+        valid_from  = req.valid_from,
+        valid_until = req.valid_until,
+        now_ms      = int(time.time() * 1000),
+    )
+
     t0 = time.time()
     try:
-        records, stats = await scrap.run_scrape(
+        benefits, stats = await scrap.run_scrape(
             seeds          = seeds,
             query          = req.query,
             output_dir     = str(job_dir),
@@ -142,16 +155,8 @@ async def scrape(req: ScrapeRequest) -> Any:
             card_filter    = req.card_filter,
             program_name   = req.program_name,
             tier           = req.tier,
+            hydration_opts = hydration_opts,
             headless       = req.headless,
-        )
-
-        benefits = scrap.hydrate_to_benefits(
-            records,
-            card_id     = req.card_id,
-            bank_id     = req.bank_id,
-            scrape_type = req.scrape_type,
-            valid_from  = req.valid_from,
-            valid_until = req.valid_until,
         )
 
         stats["wall_seconds"] = round(time.time() - t0, 1)

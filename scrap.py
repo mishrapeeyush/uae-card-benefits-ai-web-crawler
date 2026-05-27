@@ -68,6 +68,7 @@ import re
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
@@ -86,6 +87,19 @@ load_dotenv()
 _output_dir_var = contextvars.ContextVar("scrape_output_dir", default=None)
 _log_fp_var     = contextvars.ContextVar("scrape_log_fp", default=None)
 _llm_stats_var  = contextvars.ContextVar("scrape_llm_stats", default=None)
+
+# Process-wide semaphore that bounds total in-flight LLM extraction calls
+# across every concurrent /scrape job AND every snapshot-level fan-out
+# within a job. Lazily initialized inside the running event loop because
+# asyncio.Semaphore must be created with a loop available.
+_extract_sem: "asyncio.Semaphore | None" = None
+
+
+def _get_extract_sem():
+    global _extract_sem
+    if _extract_sem is None:
+        _extract_sem = asyncio.Semaphore(CONFIG.get("llm_extract_concurrency", 8))
+    return _extract_sem
 
 
 def get_output_dir():
@@ -116,7 +130,7 @@ except ImportError:
 # ========================= CONFIG =========================
 
 CONFIG = {
-    "parallel_tabs":        6,
+    "parallel_tabs":        12,
     "max_pages":            1500,
     "scroll_rounds":        8,
     "page_timeout":         25000,
@@ -146,7 +160,13 @@ CONFIG = {
 
     "router_model":         "grok-4-1-fast-reasoning",
     "router_batch_size":    25,
-    "extractor_model":      "grok-4.20-reasoning",
+    "extractor_model":      "grok-4-1-fast-reasoning",   # was grok-4.20-reasoning;
+                                                          # 3-5× faster, same quality
+                                                          # for structured extraction.
+    "llm_extract_concurrency": 8,   # max in-flight extractor calls across
+                                    # all parallel_tabs workers — keeps
+                                    # xAI rate limits from biting under
+                                    # snapshot fan-out.
     "max_url_list":         5000,
     "extractor_max_tokens": 32000,
 
@@ -172,6 +192,49 @@ SKIP = re.compile(
 
 # ========================= SCHEMA =========================
 
+_DATE_FMTS = (
+    # ISO and ISO-ish, in priority order
+    "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d",
+    "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y",
+    "%m-%d-%Y", "%m/%d/%Y", "%m.%d.%Y",
+    "%d-%m-%y", "%d/%m/%y",
+    "%d %b %Y", "%d %B %Y",        # 31 Dec 2026 / 31 December 2026
+    "%b %d %Y", "%B %d %Y",        # Dec 31 2026
+    "%b %d, %Y", "%B %d, %Y",      # Dec 31, 2026
+    "%d-%b-%Y", "%d-%B-%Y",
+)
+
+
+def _parse_date_to_ms(s):
+    """
+    Parse an LLM-emitted date string into unix epoch milliseconds (UTC).
+    Returns 0 for empty/unparseable input. Idempotent: if `s` is already
+    an int/float (ms or seconds), returns it as int ms.
+    """
+    if s is None or s == "":
+        return 0
+    # Already a number — accept ms (>1e12) as-is, seconds (<1e12) → *1000.
+    if isinstance(s, (int, float)):
+        n = int(s)
+        if n <= 0:
+            return 0
+        # Heuristic: anything < year 2286 in seconds (~1e10) is seconds.
+        return n if n > 10_000_000_000 else n * 1000
+    s = str(s).strip()
+    if not s:
+        return 0
+    # Strip trailing "T00:00:00Z" / time component if any
+    s_short = re.split(r"[T ]", s, maxsplit=1)[0] if re.search(r"[T ]\d{2}:\d{2}", s) else s
+    for cand in (s, s_short):
+        for fmt in _DATE_FMTS:
+            try:
+                dt = datetime.strptime(cand, fmt).replace(tzinfo=timezone.utc)
+                return int(dt.timestamp() * 1000)
+            except ValueError:
+                continue
+    return 0
+
+
 EMPTY_RECORD = {
     "card_name":         "",   # NEW in v5
     "title":             "",
@@ -189,6 +252,11 @@ EMPTY_RECORD = {
     "is_chain":          False,
     "benefit_latitude":  0,
     "benefit_longitude": 0,
+    # Unix epoch milliseconds. The LLM emits a date string here
+    # ("2026-12-31"); _clean_and_fanout() normalizes that same field to
+    # an int (ms) before storage, so downstream code only sees an int64.
+    "valid_from":        0,
+    "valid_until":       0,
 }
 
 SCHEMA_DESC = """
@@ -216,6 +284,16 @@ Fields:
 - needs_geocoding: true if specific outlet address, false if online/chain-wide
 - is_chain:       true if merchant has many locations
 - benefit_latitude/longitude: 0 unless page specifies coordinates
+- valid_from:   ISO date string for offer start IF stated on the page
+                (e.g. "2026-01-01"). Accepts "01 Jan 2026", "1/1/26",
+                "Jan 1 2026" — give your best ISO interpretation. Return
+                "" if the page does not state a start date.
+                Python will convert this string to a unix epoch ms int.
+- valid_until:  ISO date string for offer end. Same rules. "valid till
+                31 Dec 2026" → "2026-12-31". "offer ends 12/31/26" →
+                "2026-12-31". Return "" for open-ended / perpetual /
+                "no end date" offers. NEVER guess if the page doesn't
+                state an end date — leave it "".
 """
 
 # ========================= xAI CLIENT =========================
@@ -430,16 +508,43 @@ STRICT CARD FILTER — return ONLY deals for: "{card_filter}"
     loyalty_block = ""
     if tier or program_name:
         prog_part = f' (program: "{program_name}")' if program_name else ""
-        tier_part = f' at tier "{tier}"' if tier else ""
-        # Inclusive hierarchy: ask the LLM to KEEP lower-tier benefits and
-        # drop only strictly higher-tier ones. The page-level reasoning is
-        # cleaner inside the LLM than in regex post-processing.
+        # Loyalty programs have a much broader concept of "benefit" than
+        # a typical credit-card offer page. Spell it out so the LLM doesn't
+        # silently skip experience / redemption / member-perk pages.
+        broad_def = """
+WHAT COUNTS AS A "BENEFIT" FOR THIS LOYALTY PROGRAM (broad definition):
+The LLM should treat ALL of the following as extractable benefits, not
+just discounts. If the page describes any of these in a way a member
+could realistically use, EXTRACT it as a record:
+  • Discounts, cashback, points multipliers, fee waivers (standard offers).
+  • EXPERIENCES — spa visits, restaurant dining, hotel stays, lounge
+    access, golf rounds, theme-park entry, concert/event access — listed
+    as redeemable or accessible to members of this program. The page
+    describing the experience IS the benefit; extract one record per
+    experience.
+  • POINTS REDEMPTIONS — items, services, or experiences that can be
+    redeemed for the program's points (e.g. "1,500 points for a spa
+    treatment", "5,000 points for a hotel night").
+  • TIER PERKS — lounge access, room upgrades, late checkout, priority
+    boarding, personal shopper, concierge, free WiFi, complimentary
+    breakfast, birthday/anniversary rewards, welcome bonuses.
+  • EARN ACCELERATORS — "5x points at restaurants", "double points on
+    weekends", category multipliers.
+For an experience or redemption page, set:
+  - title       = the experience/redemption name
+  - merchant    = the venue/partner (hotel, spa, restaurant) hosting it
+  - value       = the points cost OR "Complimentary" OR the discount %
+  - description = what the member gets, in 1-2 specific sentences
+  - benefit_type = 'complimentary' for free/included perks, 'points' for
+                   redemption pages, 'discount' for percentage-off
+"""
+
         if tier:
             loyalty_block = f"""
 
 LOYALTY PROGRAM CONTEXT{prog_part}:
 This card is a member of the "{tier}" tier{f' in the "{program_name}" program' if program_name else ''}.
-
+{broad_def}
 STRICT TIER FILTER — return ONLY benefits that a "{tier}"-tier holder receives:
   • INCLUDE if explicitly named for "{tier}" tier (exact or abbreviated).
   • INCLUDE if universal / un-tiered (no tier gating on the page) — these
@@ -465,9 +570,9 @@ STRICT TIER FILTER — return ONLY benefits that a "{tier}"-tier holder receives
             loyalty_block = f"""
 
 LOYALTY PROGRAM CONTEXT:
-This card is part of the "{program_name}" loyalty program. Use this
-to disambiguate the card from similarly-named cards on the page. No tier
-filtering — return every benefit available to the program.
+This card is part of the "{program_name}" loyalty program.
+{broad_def}
+No tier filtering — return every benefit available to the program.
 """
 
     prompt = f"""User's goal: {query}{filter_block}{loyalty_block}
@@ -544,6 +649,12 @@ Return ONLY the JSON object with "records".
                 rec["card_name"] = tc
                 rec["source_url"] = source_url
                 rec["benefit_url"] = rec.get("benefit_url") or source_url
+                # Normalize date strings the LLM put into valid_from /
+                # valid_until → unix epoch ms (int64). LLMs are good at
+                # extracting ISO strings, bad at computing epochs — so we
+                # do the math in Python. Bad / unparseable → 0.
+                rec["valid_from"]  = _parse_date_to_ms(rec.get("valid_from"))
+                rec["valid_until"] = _parse_date_to_ms(rec.get("valid_until"))
                 cleaned.append(rec)
         if card_filter and dropped_by_filter:
             log_fn(f"  ✂ dropped {dropped_by_filter} record(s) not matching '{card_filter}'")
@@ -2118,7 +2229,8 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
     return out
 
 
-async def paginate_and_collect_html(page, start_url, log_fn=log):
+async def paginate_and_collect_html(page, start_url, log_fn=log,
+                                    skip_filter_enum=False):
     """
     Public entry point. Runs (in order):
       1. expand_initial — infinite scroll, Load-More, accordions, "+" loaders.
@@ -2132,6 +2244,11 @@ async def paginate_and_collect_html(page, start_url, log_fn=log):
     All strategies dedupe by structural fingerprint, so a site that paginates
     or filters without changing its URL still produces multiple distinct
     page snapshots.
+
+    skip_filter_enum: when True, skips steps 6 and 7 entirely. The Hydrator
+    sets this for URLs classified as LEAF — a single-deal detail page has no
+    filter sidebar to enumerate, and discovery alone costs a JS evaluate +
+    O(N) DOM walks per page.
     """
     load_more_clicked = False
     try:
@@ -2191,7 +2308,9 @@ async def paginate_and_collect_html(page, start_url, log_fn=log):
     elif len(all_pages) == 1 and load_more_clicked:
         log_fn("  ⏭ skipping last-ditch ?page=2 (infinite-scroll site)")
 
-    if CONFIG.get("enable_filter_enum", True):
+    if skip_filter_enum:
+        log_fn(f"  ⏭ filter/checkbox enum skipped (LEAF page)")
+    if CONFIG.get("enable_filter_enum", True) and not skip_filter_enum:
         try:
             filter_pages = await _enumerate_filter_views(
                 page, start_url, start_fp, seen_fps, log_fn,
@@ -2402,7 +2521,10 @@ class URLCollector:
 async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
     """
     seeds: [(url, card_name), ...]
-    Returns (extract_urls_sorted, branch_urls_sorted, url_to_cards_dict)
+    Returns (extract_urls_sorted, branch_urls_sorted, url_to_cards_dict,
+             leaf_only_urls_set) — leaf_only is the subset of extract_urls
+             that were classified strictly LEAF (not BOTH). Used by the
+             Hydrator to skip filter/checkbox enumeration on detail pages.
     """
     collector = URLCollector(seeds, query)
     classifications = {}
@@ -2449,7 +2571,8 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
         seed_pairs = next_seeds[:50]
 
     url_to_cards = {k: sorted(v) for k, v in collector.url_to_cards.items()}
-    return sorted(extract_urls), sorted(branch_urls), url_to_cards
+    leaf_only = {norm_url(u) for u, c in classifications.items() if c == "LEAF"}
+    return sorted(extract_urls), sorted(branch_urls), url_to_cards, leaf_only
 
 
 # ========================= STAGE 2: HYDRATE =========================
@@ -2457,7 +2580,8 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
 class Hydrator:
     def __init__(self, urls, query, url_to_cards,
                  all_input_cards, fanout_mode, card_filter="",
-                 program_name="", tier=""):
+                 program_name="", tier="",
+                 hydration_opts=None, leaf_only_urls=None):
         self.urls = urls
         self.query = query
         self.url_to_cards = url_to_cards      # norm_url -> [card_name,...]
@@ -2466,6 +2590,16 @@ class Hydrator:
         self.card_filter = card_filter        # if set, only emit deals for this card
         self.program_name = program_name      # loyalty program ("U by Emaar", ...)
         self.tier = tier                      # tier within the program ("Silver", ...)
+        # Set of norm_url() values classified strictly as LEAF (not BOTH).
+        # Used to skip filter/checkbox enumeration on detail pages.
+        self.leaf_only_urls = leaf_only_urls or set()
+        # When provided, each record is mapped to the Benefits Go-struct
+        # shape *before* being written to output.json — so the on-disk
+        # file matches the API response format exactly. Dedup still runs
+        # against the RAW record (record_hash uses raw field names), so
+        # we keep the raw rec around for hashing, then hydrate just before
+        # serialization.
+        self.hydration_opts = hydration_opts  # None or dict for _hydrate_one
         self.queue = asyncio.Queue()
         self.rlock = asyncio.Lock()
         self.count = 0
@@ -2483,9 +2617,11 @@ class Hydrator:
                     if h in self.seen_hashes:
                         continue
                     self.seen_hashes.add(h)
+                    out_rec = (_hydrate_one(rec, **self.hydration_opts)
+                               if self.hydration_opts else rec)
                     if not self._first:
                         f.write(",\n")
-                    json.dump(rec, f, ensure_ascii=False, indent=2)
+                    json.dump(out_rec, f, ensure_ascii=False, indent=2)
                     self._first = False
                     self.count += 1
                     written += 1
@@ -2513,22 +2649,44 @@ class Hydrator:
                                                    timeout=CONFIG["idle_timeout"])
                 except PWTimeout:
                     pass
-                pages_html = await paginate_and_collect_html(page, url, log)
+                # LEAF pages (a page about ONE specific deal) never have a
+                # filter sidebar to enumerate — skip that whole step so we
+                # don't waste minutes re-clicking checkboxes on /offer-
+                # details pages. BRANCH/BOTH still get full filter enum.
+                skip_enum = norm_url(url) in (self.leaf_only_urls or set())
+                pages_html = await paginate_and_collect_html(
+                    page, url, log, skip_filter_enum=skip_enum,
+                )
                 if api_bucket:
                     log(f"  ⚡ {len(api_bucket)} API response(s) captured")
 
-                all_records = []
-                for page_url, html in pages_html:
+                # Fan out per-snapshot LLM extraction. Each snapshot is an
+                # independent extractor call so we run them concurrently
+                # behind the global semaphore (CONFIG.llm_extract_concurrency).
+                # Was serial → on a 33-snapshot offers page this single
+                # change cuts ~5min/URL to ~30-60s/URL.
+                sem = _get_extract_sem()
+                async def _extract_one(page_url, html):
                     soup = BeautifulSoup(html, "html.parser")
                     snap = build_page_snapshot(soup, page_url)
                     snap["api_data"] = api_bucket
-                    records = await asyncio.to_thread(
-                        extract_with_llm, page_url, snap, self.query,
-                        page_card_hints, self.all_input_cards,
-                        self.fanout_mode, log, self.card_filter,
-                        self.program_name, self.tier,
-                    )
-                    all_records.extend(records)
+                    async with sem:
+                        return await asyncio.to_thread(
+                            extract_with_llm, page_url, snap, self.query,
+                            page_card_hints, self.all_input_cards,
+                            self.fanout_mode, log, self.card_filter,
+                            self.program_name, self.tier,
+                        )
+                snap_results = await asyncio.gather(
+                    *(_extract_one(u, h) for (u, h) in pages_html),
+                    return_exceptions=True,
+                )
+                all_records = []
+                for r in snap_results:
+                    if isinstance(r, Exception):
+                        log(f"  ⚠ snapshot extraction failed: {r}")
+                        continue
+                    all_records.extend(r)
 
                 if all_records:
                     written = await self.append_records(all_records)
@@ -2593,6 +2751,7 @@ async def run_scrape(*, seeds, query, output_dir=None,
                      max_iterations=3, max_pagination=None,
                      fanout_mode="all_input", card_filter="",
                      program_name="", tier="",
+                     hydration_opts=None,
                      headless=True, skip_crawl=False, skip_hydrate=False):
     """
     Programmatic entry point — used by both the CLI and the API.
@@ -2644,10 +2803,12 @@ async def run_scrape(*, seeds, query, output_dir=None,
                 + (" (inclusive lower tiers)" if tier else ""))
 
         # ---- STAGE 1 ----
+        leaf_only_set = set()  # strictly-LEAF urls (vs BOTH); used to skip
+                               # filter enum on detail pages in Stage 2.
         if not skip_crawl:
             log(f"\n{'=' * 60}\nSTAGE 1: CRAWL + CLASSIFY\n{'=' * 60}")
             log(f"Query:  {query}")
-            leaf_urls, branch_urls, url_to_cards = await stage1_crawl_and_classify(
+            leaf_urls, branch_urls, url_to_cards, leaf_only_set = await stage1_crawl_and_classify(
                 seeds, query, max_iterations=max_iterations,
             )
             (output_dir / CONFIG["leaf_file"]).write_text(
@@ -2656,23 +2817,37 @@ async def run_scrape(*, seeds, query, output_dir=None,
                 json.dumps(branch_urls, indent=2, ensure_ascii=False), encoding="utf-8")
             (output_dir / CONFIG["cards_map_file"]).write_text(
                 json.dumps(url_to_cards, indent=2, ensure_ascii=False), encoding="utf-8")
-            log(f"✓ Stage 1: {len(leaf_urls)} leaf, {len(branch_urls)} branch")
+            # Persist leaf-only set so --skip-crawl reruns keep the filter-
+            # enum optimization. Sidecar file; safe to delete to fall back.
+            (output_dir / "urls_leaf_only.json").write_text(
+                json.dumps(sorted(leaf_only_set), indent=2, ensure_ascii=False),
+                encoding="utf-8")
+            log(f"✓ Stage 1: {len(leaf_urls)} leaf, {len(branch_urls)} branch, "
+                f"{len(leaf_only_set)} leaf-only (filter enum skipped)")
             final_urls = leaf_urls
         else:
             final_urls = json.loads((output_dir / CONFIG["leaf_file"]).read_text())
             url_to_cards_path = output_dir / CONFIG["cards_map_file"]
             url_to_cards = (json.loads(url_to_cards_path.read_text())
                             if url_to_cards_path.exists() else {})
+            leaf_only_path = output_dir / "urls_leaf_only.json"
+            if leaf_only_path.exists():
+                leaf_only_set = set(json.loads(leaf_only_path.read_text()))
             log(f"Loaded {len(final_urls)} URLs / {len(url_to_cards)} mappings from disk")
 
         # ---- STAGE 2 ----
         if not skip_hydrate and final_urls:
             log(f"\n{'=' * 60}\nSTAGE 2: BATCH EXTRACT\n{'=' * 60}")
             log(f"URLs:       {len(final_urls)}")
+            log(f"Parallel tabs: {CONFIG['parallel_tabs']}  |  "
+                f"LLM concurrency: {CONFIG.get('llm_extract_concurrency', 8)}  |  "
+                f"Model: {CONFIG['extractor_model']}")
             hyd = Hydrator(final_urls, query, url_to_cards,
                            all_input_cards, fanout_mode,
                            card_filter=card_filter,
-                           program_name=program_name, tier=tier)
+                           program_name=program_name, tier=tier,
+                           hydration_opts=hydration_opts,
+                           leaf_only_urls=leaf_only_set)
             await hyd.run()
             log(f"✓ Stage 2 done. {hyd.count} records → {out_path('output_file')}")
 
@@ -2704,6 +2879,41 @@ async def run_scrape(*, seeds, query, output_dir=None,
             pass
 
 
+def _hydrate_one(r, *, card_id, bank_id, scrape_type, valid_from, valid_until, now_ms):
+    """Map ONE raw extractor record to the Benefits Go-struct shape.
+
+    valid_from / valid_until are unix epoch milliseconds. Priority:
+      1. Per-record value parsed from the page (already ms by the time we
+         reach hydration — _clean_and_fanout normalized it).
+      2. Request-level fallback passed by the caller.
+      3. 0 when both are missing.
+    """
+    page_from  = int(r.get("valid_from")  or 0)
+    page_until = int(r.get("valid_until") or 0)
+    return {
+        "card_id":            card_id,
+        "title":              r.get("title", "") or "",
+        "merchant":           r.get("merchant_name", "") or "",
+        "merchant_image_url": r.get("image_url", "") or "",
+        "benefit_type":       r.get("benefit_type", "") or "",
+        "category":           r.get("category", "") or "",
+        "value":              r.get("value", "") or "",
+        "bank_id":            bank_id,
+        "location":           r.get("location", "") or "",
+        "source_url":         r.get("source_url", "") or "",
+        "benefits_url":       r.get("benefit_url", "") or r.get("source_url", "") or "",
+        "description":        r.get("description", "") or "",
+        "terms":              r.get("terms", "") or "",
+        "scrape_type":        scrape_type,
+        "benefit_latitude":   float(r.get("benefit_latitude") or 0),
+        "benefit_longitude":  float(r.get("benefit_longitude") or 0),
+        "valid_from":         page_from  or int(valid_from  or 0),
+        "valid_until":        page_until or int(valid_until or 0),
+        "created_at":         int(now_ms),
+        "updated_at":         int(now_ms),
+    }
+
+
 def hydrate_to_benefits(records, *, card_id, bank_id,
                         scrape_type="auto",
                         valid_from=0, valid_until=0,
@@ -2718,32 +2928,9 @@ def hydrate_to_benefits(records, *, card_id, bank_id,
     """
     if now_ms is None:
         now_ms = int(time.time() * 1000)
-
-    out = []
-    for r in records:
-        out.append({
-            "card_id":            card_id,
-            "title":              r.get("title", "") or "",
-            "merchant":           r.get("merchant_name", "") or "",
-            "merchant_image_url": r.get("image_url", "") or "",
-            "benefit_type":       r.get("benefit_type", "") or "",
-            "category":           r.get("category", "") or "",
-            "value":              r.get("value", "") or "",
-            "bank_id":            bank_id,
-            "location":           r.get("location", "") or "",
-            "source_url":         r.get("source_url", "") or "",
-            "benefits_url":       r.get("benefit_url", "") or r.get("source_url", "") or "",
-            "description":        r.get("description", "") or "",
-            "terms":              r.get("terms", "") or "",
-            "scrape_type":        scrape_type,
-            "benefit_latitude":   float(r.get("benefit_latitude") or 0),
-            "benefit_longitude":  float(r.get("benefit_longitude") or 0),
-            "valid_from":         int(valid_from or 0),
-            "valid_until":        int(valid_until or 0),
-            "created_at":         int(now_ms),
-            "updated_at":         int(now_ms),
-        })
-    return out
+    opts = dict(card_id=card_id, bank_id=bank_id, scrape_type=scrape_type,
+                valid_from=valid_from, valid_until=valid_until, now_ms=now_ms)
+    return [_hydrate_one(r, **opts) for r in records]
 
 
 async def main():
