@@ -1,4 +1,4 @@
-ARG PLAYWRIGHT_VERSION=v1.50.0-jammy
+ARG PLAYWRIGHT_VERSION=v1.60.0-jammy
 FROM mcr.microsoft.com/playwright/python:${PLAYWRIGHT_VERSION}
 
 # ----- env -----
