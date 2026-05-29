@@ -1,22 +1,36 @@
 """
 FastAPI wrapper around scrap.run_scrape().
 
-POST /scrape — long-running (4-5 hours per URL). Each request gets its own
-temp output directory so concurrent jobs don't collide on output.json /
-urls_leaf.json / etc. Returns the hydrated Benefits records inline.
+Two flows:
 
-GET /healthz — liveness check.
+  Sync (legacy):
+    POST /scrape — blocks until done; returns benefits inline. Long requests
+    require a 6h client timeout AND a healthy LB / ingress that won't drop
+    idle sockets. Kept for backwards compatibility only.
+
+  Async (recommended for jobs > 5 min):
+    POST   /scrape/jobs        — kicks off scrape, returns {job_id} immediately.
+    GET    /scrape/jobs/{id}   — returns {status, benefits?, stats?, error?}.
+    DELETE /scrape/jobs/{id}   — removes the job dir + state (and cancels if running).
+
+  Job state lives as state.json in each per-job temp dir, so a client can
+  fetch the result after disconnect/restart. The scrapper itself has no
+  checkpoints, so if THIS pod restarts, any in-flight job is lost; on cold
+  start we mark such jobs as failed so clients see a terminal state instead
+  of waiting forever.
+
+  GET /healthz — liveness check.
 
 Run:
-    # 21600 = 6 hours of keep-alive timeout (must outlive the slowest scrape)
+    # 21600s = 6h keep-alive (only needed for the legacy sync /scrape endpoint;
+    # async clients can disconnect immediately after submit).
     uvicorn api:app --host 0.0.0.0 --port 8000 --timeout-keep-alive 21600
-
-Client-side: set request timeout to at least 6 hours (e.g.
-http.Client{Timeout: 6*time.Hour}).
 """
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import shutil
 import tempfile
 import time
@@ -35,7 +49,7 @@ import scrap
 app = FastAPI(
     title="Card-Benefits Scraper",
     description="LLM-guided web scraper that returns hydrated Benefits records.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -89,11 +103,12 @@ class ScrapeRequest(BaseModel):
                                             "If empty, falls back to SERPER_API_KEY env var. "
                                             "If neither is set, enrichment is silently skipped.")
 
-    # Lifecycle
+    # Lifecycle (applies to the legacy sync /scrape endpoint only).
+    # The async /scrape/jobs flow always keeps artifacts until DELETE is called.
     keep_artifacts: bool = Field(False,
-                                 description="If true, leave the per-job temp dir on disk "
-                                             "(its path is returned in stats.output_dir). "
-                                             "Default: delete after returning.")
+                                 description="Sync endpoint only. If true, leave the per-job "
+                                             "temp dir on disk (its path is returned in "
+                                             "stats.output_dir). Ignored by /scrape/jobs.")
 
 
 class ScrapeResponse(BaseModel):
@@ -102,7 +117,149 @@ class ScrapeResponse(BaseModel):
     job_id: str
 
 
+class JobSubmitResponse(BaseModel):
+    job_id: str
+    status: str  # always "running" on submit
+
+
+class JobStatusResponse(BaseModel):
+    job_id: str
+    status: str  # "running" | "done" | "failed"
+    created_at: float
+    updated_at: float
+    benefits: Optional[list[dict]] = None
+    stats: Optional[dict] = None
+    error: Optional[str] = None
+    traceback: Optional[str] = None
+
+
+# --------------------------- job state on disk ----------------------------
+#
+# Truth lives on disk so a GET after pod restart still finds the result
+# (provided the job had reached a terminal state before the restart).
+# _RUNNING_TASKS is process-local and used only for cancellation on DELETE.
+
+JOB_PREFIX = "scrape-"
+STATE_FILE = "state.json"
+
+_RUNNING_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _job_dir(job_id: str) -> Path:
+    return Path(tempfile.gettempdir()) / f"{JOB_PREFIX}{job_id}"
+
+
+def _state_path(job_id: str) -> Path:
+    return _job_dir(job_id) / STATE_FILE
+
+
+def _write_state(job_id: str, state: dict) -> None:
+    p = _state_path(job_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    state["updated_at"] = time.time()
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, p)  # atomic rename on POSIX
+
+
+def _read_state(job_id: str) -> Optional[dict]:
+    p = _state_path(job_id)
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def _mark_orphans_failed() -> int:
+    """Any state.json still in 'running' on cold start is from a dead process."""
+    tmp = Path(tempfile.gettempdir())
+    n = 0
+    if not tmp.exists():
+        return 0
+    for d in tmp.glob(f"{JOB_PREFIX}*"):
+        if not d.is_dir():
+            continue
+        job_id = d.name[len(JOB_PREFIX):]
+        st = _read_state(job_id)
+        if st and st.get("status") == "running":
+            st["status"] = "failed"
+            st["error"] = "scrapper process restarted before job completed"
+            _write_state(job_id, st)
+            n += 1
+    return n
+
+
+# --------------------------- background job runner ------------------------
+
+async def _run_job(job_id: str, req: ScrapeRequest, created_at: float) -> None:
+    """Wrap run_scrape; persist terminal state. Never raises."""
+    job_dir = _job_dir(job_id)
+    seeds = [(req.url, req.card_name or "")]
+    hydration_opts = dict(
+        card_id=req.card_id,
+        bank_id=req.bank_id,
+        scrape_type=req.scrape_type,
+        valid_from=req.valid_from,
+        valid_until=req.valid_until,
+        now_ms=int(time.time() * 1000),
+    )
+    t0 = time.time()
+    try:
+        benefits, stats = await scrap.run_scrape(
+            seeds=seeds,
+            query=req.query,
+            output_dir=str(job_dir),
+            max_iterations=req.max_iterations,
+            fanout_mode=req.fanout_mode,
+            card_filter=req.card_filter,
+            program_name=req.program_name,
+            tier=req.tier,
+            hydration_opts=hydration_opts,
+            enrich_serper=req.enrich_serper,
+            serper_api_key=req.serper_api_key,
+            headless=req.headless,
+        )
+        stats["wall_seconds"] = round(time.time() - t0, 1)
+        stats["benefits_count"] = len(benefits)
+        stats["job_id"] = job_id
+
+        _write_state(job_id, {
+            "job_id": job_id,
+            "status": "done",
+            "created_at": created_at,
+            "benefits": benefits,
+            "stats": stats,
+        })
+    except asyncio.CancelledError:
+        _write_state(job_id, {
+            "job_id": job_id,
+            "status": "failed",
+            "created_at": created_at,
+            "error": "job cancelled",
+        })
+        raise
+    except Exception as e:
+        _write_state(job_id, {
+            "job_id": job_id,
+            "status": "failed",
+            "created_at": created_at,
+            "error": str(e),
+            "traceback": traceback.format_exc(),
+        })
+    finally:
+        _RUNNING_TASKS.pop(job_id, None)
+
+
 # --------------------------- endpoints ------------------------------------
+
+@app.on_event("startup")
+async def _on_startup() -> None:
+    n = _mark_orphans_failed()
+    if n:
+        print(f"[startup] marked {n} orphan job(s) as failed")
+
 
 @app.get("/healthz")
 def healthz() -> dict:
@@ -112,40 +269,25 @@ def healthz() -> dict:
 @app.post("/scrape", response_model=ScrapeResponse)
 async def scrape(req: ScrapeRequest) -> Any:
     """
-    Run a single end-to-end scrape and return Benefits-shaped records.
+    LEGACY synchronous endpoint. Blocks 30 min – 6h. Prefer /scrape/jobs.
 
-    Each request:
-      • gets its own temp directory under /tmp/scrape-job-<uuid>/ for
-        output.json, urls_leaf.json, urls_branch.json, run.log
-      • runs concurrently with other in-flight requests (isolated state
-        via contextvars in scrap.py)
-      • takes 30 min – 6 hours depending on site size
-
-    Returns: {benefits: [...], stats: {...}, job_id: "..."}.
+    Each request gets its own temp directory under /tmp/scrape-job-<uuid>/.
+    On success: returns {benefits, stats, job_id}.
     On exception: 500 with {detail, job_id, traceback}.
     """
     job_id = f"job-{uuid.uuid4().hex[:12]}"
-    job_dir = Path(tempfile.gettempdir()) / f"scrape-{job_id}"
+    job_dir = _job_dir(job_id)
 
     seeds = [(req.url, req.card_name or "")]
 
-    # Validate fanout_mode early — scrap.py would crash mid-run otherwise.
     if req.fanout_mode not in ("all_input", "crawl_set"):
         raise HTTPException(status_code=400,
                             detail=f"fanout_mode must be 'all_input' or 'crawl_set', "
                                    f"got {req.fanout_mode!r}")
 
-    # Optional per-job CONFIG override. We can't safely mutate the global
-    # CONFIG dict from a parallel request; max_pagination is a soft knob
-    # so we leave it on the global default for now and document this.
     if req.max_pagination is not None and req.max_pagination != scrap.CONFIG["max_pagination_pages"]:
-        # Best-effort warning, not an error — the global value still applies.
         pass
 
-    # Hydration options — passed straight through to the Hydrator so each
-    # record is written to output.json in the final Benefits-shaped format
-    # (merchant_image_url, benefits_url, card_id, bank_id, timestamps, …).
-    # No separate post-hydration pass.
     hydration_opts = dict(
         card_id     = req.card_id,
         bank_id     = req.bank_id,
@@ -196,12 +338,67 @@ async def scrape(req: ScrapeRequest) -> Any:
                 pass
 
 
+@app.post("/scrape/jobs", response_model=JobSubmitResponse, status_code=202)
+async def submit_scrape_job(req: ScrapeRequest) -> JobSubmitResponse:
+    """
+    Async submit. Kicks off the scrape in the background and returns
+    {job_id} immediately. Poll GET /scrape/jobs/{job_id} for status/result.
+    Call DELETE /scrape/jobs/{job_id} when done to free disk.
+    """
+    if req.fanout_mode not in ("all_input", "crawl_set"):
+        raise HTTPException(status_code=400,
+                            detail=f"fanout_mode must be 'all_input' or 'crawl_set', "
+                                   f"got {req.fanout_mode!r}")
+
+    job_id = f"job-{uuid.uuid4().hex[:12]}"
+    _job_dir(job_id).mkdir(parents=True, exist_ok=True)
+
+    now = time.time()
+    _write_state(job_id, {
+        "job_id": job_id,
+        "status": "running",
+        "created_at": now,
+    })
+
+    task = asyncio.create_task(_run_job(job_id, req, now))
+    _RUNNING_TASKS[job_id] = task
+    return JobSubmitResponse(job_id=job_id, status="running")
+
+
+@app.get("/scrape/jobs/{job_id}", response_model=JobStatusResponse)
+async def get_scrape_job(job_id: str) -> JobStatusResponse:
+    """
+    Return current job status. Terminal states ('done', 'failed') survive
+    pod restarts; 'running' jobs lost to a restart are reconciled to
+    'failed' on startup.
+    """
+    st = _read_state(job_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail=f"job {job_id} not found")
+    return JobStatusResponse(**st)
+
+
+@app.delete("/scrape/jobs/{job_id}", status_code=204)
+async def delete_scrape_job(job_id: str) -> None:
+    """
+    Cancel (if still running) and remove the job's temp dir + state.
+    Idempotent: returns 204 even if the job is already gone.
+    """
+    task = _RUNNING_TASKS.pop(job_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+    d = _job_dir(job_id)
+    if d.exists():
+        shutil.rmtree(d, ignore_errors=True)
+
+
 # --------------------------- dev runner -----------------------------------
 
 if __name__ == "__main__":
     import uvicorn
-    # The keep-alive timeout has to outlive the longest expected scrape.
-    # 21600s = 6 hours. Bump higher if your sites need it.
+    # The keep-alive timeout has to outlive the longest expected scrape on
+    # the legacy sync endpoint. Async clients can disconnect immediately.
+    # 21600s = 6h. Bump higher if your sites need it.
     uvicorn.run(
         "api:app",
         host="0.0.0.0",
