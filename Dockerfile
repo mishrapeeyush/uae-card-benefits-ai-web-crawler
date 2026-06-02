@@ -35,12 +35,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request,sys; \
 sys.exit(0 if urllib.request.urlopen('http://localhost:8000/healthz', timeout=3).status==200 else 1)"
 
-# Single worker — Playwright with parallel tabs already saturates one
-# process; multiple workers would multiply RAM. Scale horizontally with
-# more containers instead.
-#
-# --timeout-keep-alive 43200 = 12 h. Long enough for the biggest UAE-bank
-# scrape with comfortable headroom.
+
 CMD ["uvicorn", "api:app", \
      "--host",                "0.0.0.0", \
      "--port",                "8000", \
