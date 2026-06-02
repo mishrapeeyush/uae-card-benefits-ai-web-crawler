@@ -133,6 +133,20 @@ class JobStatusResponse(BaseModel):
     traceback: Optional[str] = None
 
 
+class JobSummary(BaseModel):
+    job_id: str
+    status: str  # "running" | "done" | "failed"
+    created_at: float
+    updated_at: float
+    in_memory: bool  # True if the asyncio task is still tracked this process
+
+
+class JobListResponse(BaseModel):
+    total: int
+    counts: dict[str, int]  # status -> count, e.g. {"running": 1, "done": 3}
+    jobs: list[JobSummary]
+
+
 # --------------------------- job state on disk ----------------------------
 #
 # Truth lives on disk so a GET after pod restart still finds the result
@@ -170,6 +184,31 @@ def _read_state(job_id: str) -> Optional[dict]:
         return json.loads(p.read_text())
     except (json.JSONDecodeError, OSError):
         return None
+
+
+def _list_jobs() -> list[dict]:
+    """Enumerate every job on disk by scanning /tmp for job dirs.
+
+    This is the source of truth for cleanup — it sees terminal jobs left
+    behind by past requests, not just the ones running in this process.
+    """
+    tmp = Path(tempfile.gettempdir())
+    out: list[dict] = []
+    if not tmp.exists():
+        return out
+    for d in sorted(tmp.glob(f"{JOB_PREFIX}*")):
+        if not d.is_dir():
+            continue
+        job_id = d.name[len(JOB_PREFIX):]
+        st = _read_state(job_id)
+        if st is None:
+            # Dir exists but no/unreadable state.json — surface it anyway so
+            # cleanup tooling knows it's there.
+            st = {"job_id": job_id, "status": "unknown",
+                  "created_at": 0.0, "updated_at": 0.0}
+        st["in_memory"] = job_id in _RUNNING_TASKS
+        out.append(st)
+    return out
 
 
 def _mark_orphans_failed() -> int:
@@ -363,6 +402,30 @@ async def submit_scrape_job(req: ScrapeRequest) -> JobSubmitResponse:
     task = asyncio.create_task(_run_job(job_id, req, now))
     _RUNNING_TASKS[job_id] = task
     return JobSubmitResponse(job_id=job_id, status="running")
+
+
+@app.get("/scrape/jobs", response_model=JobListResponse)
+async def list_scrape_jobs() -> JobListResponse:
+    """
+    List every job currently on disk (running + terminal), with a count
+    per status. Use this for container cleanup: anything with a terminal
+    status ('done'/'failed') is safe to DELETE to reclaim /tmp space.
+    """
+    jobs = _list_jobs()
+    counts: dict[str, int] = {}
+    for j in jobs:
+        counts[j["status"]] = counts.get(j["status"], 0) + 1
+    return JobListResponse(
+        total=len(jobs),
+        counts=counts,
+        jobs=[JobSummary(
+            job_id=j["job_id"],
+            status=j["status"],
+            created_at=j.get("created_at", 0.0),
+            updated_at=j.get("updated_at", 0.0),
+            in_memory=j.get("in_memory", False),
+        ) for j in jobs],
+    )
 
 
 @app.get("/scrape/jobs/{job_id}", response_model=JobStatusResponse)
