@@ -7,6 +7,7 @@ description: Use when working on pagination, Load-More and "+" buttons, infinite
 
 Runs on every page in both Stage 1 and Stage 2 and returns a list of `(url, html)` snapshots. It is the main cost driver. Order:
 
+0. `_wait_rendered`: network idle, then no visible spinner/skeleton and stable visible text (`render_timeout` 12 s). Also run in each filter tab.
 1. `expand_initial`: lazy-scroll up to `scroll_rounds` (8); `click_load_more_until_settled` (CSS selectors in `LOAD_MORE_SELECTORS`,
    then the JS "+" detector `PLUS_BUTTON_JS`) until body text stops growing (`load_more_growth_tolerance` 100 chars, 2 stale rounds,
    `max_load_more_iterations` 40); then accordions (`ACCORDION_SELECTORS`, cap `max_accordion_clicks` 25). Returns whether a load-more
@@ -17,19 +18,28 @@ Runs on every page in both Stage 1 and Stage 2 and returns a list of `(url, html
 4. If still one page: `_sweep_numbered_pages_fp` (elided pagers such as `1 2 3 … 23` with no active marker; re-discovers visible numbers
    after each click).
 5. If still one page and no load-more was clicked: guess `?page=2` (`_first_url_with_page_param`).
-6. Unless the URL is strictly LEAF: `_enumerate_filter_views` (button/anchor/tab groups, up to 6 groups; groups inside `header`/`footer`/`[role=banner|contentinfo|menu]`,
+6. Unless the URL is strictly LEAF (first returning the tab to the start URL if paging moved or changed it): `_enumerate_filter_views` (button/anchor/tab groups, up to 6 groups; groups inside `header`/`footer`/`[role=banner|contentinfo|menu]`, `dialog`/`[role=dialog|alertdialog]`/`[aria-modal]`,
    and groups where every item is a link to another page, are treated as site navigation and skipped) and
-   `_enumerate_checkbox_filters` (sidebar checkboxes). Chips run concurrently, each in its own fresh tab (`_chip_view`; `filter_parallel_tabs` 3 per page, `filter_tabs_total` 6 process-wide via `_get_chip_tab_sem`). Per chip: open the start URL, `expand_initial`, click, settle, exhaust
+   `_enumerate_checkbox_filters` (sidebar checkboxes; boxes inside header/footer/nav/dialog are ignored, e.g. cookie toggles, and each heading+label is tried once because nested containers repeat groups). Chips and checkboxes run concurrently, each in its own fresh tab (`_chip_view`/`_checkbox_view`; `filter_parallel_tabs` 3 per page, `filter_tabs_total` 6 process-wide via `_get_chip_tab_sem`). Per control: open the start URL, `expand_initial`, click, settle, exhaust
    load-more, then paginate under that state. Cap `max_filter_chips` 60, counted separately in each of the two enumerators. Also `page_expand_budget_s` (240 s from the start of
-   `paginate_and_collect_html`; no new chip starts after it), and a view is kept only if >= 10% of its text lines are new (`_is_novel`); 3 non-novel views in a row
-   end that group. API responses intercepted during chip views are not collected (the chip tabs have no listener). Checkbox enumeration is still sequential on the page's own tab.
-   Popups: clicks (e.g. the "+" buttons on lifestyle.emiratesnbd.com) open card pages in new windows; `_guard_context` closes every page not opened through `_new_tab`
+   `paginate_and_collect_html`; no new chip starts after it), and a view is kept only if it has at least one new text line of 20+ chars outside nav/header/footer (`_is_novel`); `filter_stop_after` (3) clicks in a row
+   that change nothing or add nothing new end that group (navigation or click errors do not count). API responses intercepted during chip views are not collected (the chip tabs have no listener).
+   Every pager, chip and checkbox click waits for the XHR/fetch requests it starts (`_Requests`): a pager highlight changes the DOM before the new list arrives.
+   The numbered sweep gives each page number 3 tries. Popups: clicks (e.g. the "+" buttons on lifestyle.emiratesnbd.com) open card pages in new windows; `_guard_context` closes every page not opened through `_new_tab`
    (146 leaked windows and 25 s navigation timeouts before; 3 left after). All tabs must be created with `_new_tab`. Measured on real pages (2026-12): ADIB's 404 page spent 160 s clicking menu items before, 23 s after; Mashreq tabs (Accounts, Cards, Loans, Transfers)
    are still found as real content views; a synthetic site's redundant category chips were dropped.
 
 Every strategy dedupes on `structural_fingerprint`: an md5 of the text of result-like containers (`main`, `article`, `[class*=deal|offer|card|tile|result|item]`,
-`li`, `tr`; 10-800 chars; nav/header/footer removed; first 300 chunks). `settle_after_pagination` polls it until it differs from the
+`li`, `tr`; 10-800 chars; nav/header/footer removed; all chunks). `settle_after_pagination` polls it until it differs from the
 previous fingerprint and is stable for `pagination_stable_polls` (2) polls within `pagination_content_timeout` (6 s). It never clicks.
+
+## Completeness
+
+For pagers, compare captured pages with each pager's last number; line-diffing alone hid missing pages. ADCB (2026-12-24, seed `adcb.com/offers`): all 77 Dining pages and every
+other category page in 2 of 2 runs; before the fixes a run got 1 to 213 offer lines.
+
+To check that no offers are lost, compare the default run with an exhaustive one (`filter_stop_after` huge, `_is_novel` patched to True, long `page_expand_budget_s`)
+and diff the offer-like lines. The exhaustive run shares change detection and control discovery with the default one, so it cannot reveal content neither of them reaches.
 
 ## Link filtering
 

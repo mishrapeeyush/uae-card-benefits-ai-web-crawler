@@ -69,6 +69,17 @@ three labels for `x.com.ae` style), so `www.emiratesnbd.com` accepts `lifestyle.
 
 **22. FIXED (2026-12-23, this branch) Popup windows piled up and filter sweeps were sequential and slow. Reproduced (real browser, lifestyle.emiratesnbd.com/en/deals).** The "+" clicks opened ~18 card-page windows per expansion; 146-173 were open after a sweep and re-navigations timed out at 25 s. Fixed by `_guard_context`/`_new_tab`; chips now run in parallel tabs. Probes: synthetic site 25.4 s sequential vs 14.5 s with 3 tabs, identical 27 offers, no leaked tabs, survives clicks that raise and a tiny budget; ENBD deals page 274 s -> 102 s with the same 427 unique text lines. Not verified: every ENBD chip (only 3 of 17 views were new content, the rest were judged redundant or stopped by the 3-in-a-row rule, which could end a group early).
 
+**23. FIXED (2026-12-23, this branch) `structural_fingerprint` hashes only the first 300 chunks. Reproduced (pure function).** `chunks[:300]` in `scrap.py`: two 400-item lists differing only
+after item 350 hash the same, so paging, load-more and filter clicks that change only the tail of a long list read as "nothing changed".
+
+**24. FIXED (2026-12-23, this branch) `_is_novel` drops views with a few new offers. Reproduced (pure function).** A view with 2 unseen offers among 29 lines is below `min_new` 0.10 and discarded.
+Site chrome lines also counted in the denominator. Now all chunks are hashed, and a view is dropped only when it has no new line outside script/nav/header/footer.
+
+**25. FIXED (2026-12-24, this branch) Client-rendered lists were captured too early. Reproduced (adcb.com/offers).** Three causes: expansion started before the app drew;
+filter discovery ran on the tab left by the paging guess (`?page=2`); a pager highlight counted as new content while the list request was in flight (page 2 held page 1's
+offers). Seed runs gave 1 to 213 offer lines; after `_wait_rendered`, returning to the start URL and `_Requests`, all pages in 2 of 2 runs. Open: Mashreq offer-line count varies
+between runs (36 to 46, cause not traced); a filtered view whose first page is already known is not paged.
+
 **10. FIXED (2026-12-23, this branch) Stage 2 reloaded and re-expanded pages Stage 1 had just expanded. Reproduced.** Cause: Stage 1 needs links, Stage 2 needs
 snapshots, and nothing was shared, so every extract URL Stage 1 visited (the seed and BOTH pages) went through the browser and `paginate_and_collect_html` twice.
 Now Stage 1 keeps their snapshots and API bucket and the Hydrator reuses them. Probe (local site, real Chromium, stubbed LLM): `/offers` loads 2 -> 1,
