@@ -83,11 +83,11 @@ Stage 2 repeats it (`:2664`). Stage 1 only needs links. Fix: a light mode for St
   navigated; `seed_pairs = next_seeds[:50]` (`:2578`) drops further branches silently; batches run sequentially (`:376`).
 - Fix: ignore keys not in the batch; log truncation; batch concurrently.
 
-**12. FIXED (2026-12-23, this branch, uncommitted) Serper image blocklist false positives. Reproduced.** The blocklist and Serper image lookup were removed; original finding: `serper.py:88` uses `host.endswith(bad)` with no dot boundary, so `netflix.com`, `fedex.com`,
+**12. FIXED (2026-12-23, commit 5c753e3) Serper image blocklist false positives. Reproduced.** The blocklist and Serper image lookup were removed; original finding: `serper.py:88` uses `host.endswith(bad)` with no dot boundary, so `netflix.com`, `fedex.com`,
 `dropbox.com`, `wix.com` and `premedium.com` returned blocked (via the entries `x.com` and `medium.com`). Fix: drop the bare `endswith(bad)` clause and keep
 `host == bad or host.endswith("." + bad)`.
 
-**13. Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:103-122`) uses substring in either direction: merchant `Emirates`
+**13. Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:54-`) uses substring in either direction: merchant `Emirates`
 on `emiratesnbd.com`, `Noon` on `noonbank.com` and `Etihad` on `etihadcard.com` returned True (skipped, so no geo or image). Fix: require normalized
 equality or a whole-word match.
 
