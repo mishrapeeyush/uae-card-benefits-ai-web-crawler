@@ -19,10 +19,12 @@ Runs on every page in both Stage 1 and Stage 2 and returns a list of `(url, html
 5. If still one page and no load-more was clicked: guess `?page=2` (`_first_url_with_page_param`).
 6. Unless the URL is strictly LEAF: `_enumerate_filter_views` (button/anchor/tab groups, up to 6 groups; groups inside `header`/`footer`/`[role=banner|contentinfo|menu]`,
    and groups where every item is a link to another page, are treated as site navigation and skipped) and
-   `_enumerate_checkbox_filters` (sidebar checkboxes). Per chip: re-navigate to the start URL, `expand_initial`, click, settle, exhaust
+   `_enumerate_checkbox_filters` (sidebar checkboxes). Chips run concurrently, each in its own fresh tab (`_chip_view`; `filter_parallel_tabs` 3 per page, `filter_tabs_total` 6 process-wide via `_get_chip_tab_sem`). Per chip: open the start URL, `expand_initial`, click, settle, exhaust
    load-more, then paginate under that state. Cap `max_filter_chips` 60, counted separately in each of the two enumerators. Also `page_expand_budget_s` (240 s from the start of
    `paginate_and_collect_html`; no new chip starts after it), and a view is kept only if >= 10% of its text lines are new (`_is_novel`); 3 non-novel views in a row
-   end that group. Measured on real pages (2026-12): ADIB's 404 page spent 160 s clicking menu items before, 23 s after; Mashreq tabs (Accounts, Cards, Loans, Transfers)
+   end that group. API responses intercepted during chip views are not collected (the chip tabs have no listener). Checkbox enumeration is still sequential on the page's own tab.
+   Popups: clicks (e.g. the "+" buttons on lifestyle.emiratesnbd.com) open card pages in new windows; `_guard_context` closes every page not opened through `_new_tab`
+   (146 leaked windows and 25 s navigation timeouts before; 3 left after). All tabs must be created with `_new_tab`. Measured on real pages (2026-12): ADIB's 404 page spent 160 s clicking menu items before, 23 s after; Mashreq tabs (Accounts, Cards, Loans, Transfers)
    are still found as real content views; a synthetic site's redundant category chips were dropped.
 
 Every strategy dedupes on `structural_fingerprint`: an md5 of the text of result-like containers (`main`, `article`, `[class*=deal|offer|card|tile|result|item]`,

@@ -68,6 +68,7 @@ import re
 import sys
 import tempfile
 import time
+import weakref
 from datetime import datetime, timezone
 from collections import defaultdict
 from pathlib import Path
@@ -100,6 +101,45 @@ def _get_extract_sem():
     if _extract_sem is None:
         _extract_sem = asyncio.Semaphore(CONFIG.get("llm_extract_concurrency", 8))
     return _extract_sem
+
+
+# Process-wide cap on extra tabs opened by filter sweeps, across all pages
+# and jobs (each tab is a full page in Chromium).
+_chip_tab_sem: "asyncio.Semaphore | None" = None
+
+
+def _get_chip_tab_sem():
+    global _chip_tab_sem
+    if _chip_tab_sem is None:
+        _chip_tab_sem = asyncio.Semaphore(CONFIG["filter_tabs_total"])
+    return _chip_tab_sem
+
+
+_owned_tabs = weakref.WeakSet()   # pages we opened on purpose
+
+
+async def _new_tab(ctx):
+    pg = await ctx.new_page()
+    _owned_tabs.add(pg)
+    return pg
+
+
+def _guard_context(ctx):
+    """Close every page in `ctx` that we did not open ourselves: windows a
+    click opens (target=_blank, window.open) pile up (146 seen on one bank
+    page after its "+" clicks) and slow every later navigation. Catches
+    popups even after their opener tab has closed."""
+    async def close_stray(pg):
+        await asyncio.sleep(0.3)     # let _new_tab register an own page first
+        if pg in _owned_tabs:
+            return
+        for _ in range(4):           # a page still being created can refuse the first close
+            try:
+                await pg.close()
+                return
+            except Exception:
+                await asyncio.sleep(0.5)
+    ctx.on("page", lambda pg: asyncio.ensure_future(close_stray(pg)))
 
 
 def get_output_dir():
@@ -148,6 +188,8 @@ CONFIG = {
 
     "enable_filter_enum":          True,   # iterate filter chips/tabs per page
     "max_filter_chips":            60,     # hard cap on chips clicked per page
+    "filter_parallel_tabs":        3,      # filter chips per page run in this many fresh tabs at once
+    "filter_tabs_total":           6,      # ...and at most this many such tabs process-wide
     "page_expand_budget_s":        240,    # per page: filter/checkbox sweeps stop starting new clicks after this
     "max_numbered_sweep":          1000,   # iteration cap for elided-pager walk
 
@@ -2151,14 +2193,75 @@ async def _click_filter_chip(page, group_path, label_idx):
         return False
 
 
+async def _chip_view(page, gi, li, label, group, start_url, seen_fps, seen_lines, log_fn):
+    """Open start_url fresh in `page`, click one chip and collect the views it
+    reveals. Returns (views, status): status is "novel", "redundant" (a view
+    with nothing new) or "skip" (re-navigation, click or settle failed, or the
+    click changed nothing)."""
+    silent_log = lambda _m: None   # noqa: E731
+    try:
+        await page.goto(start_url, wait_until="domcontentloaded",
+                        timeout=CONFIG["page_timeout"])
+        await expand_initial(page, log_fn=silent_log)
+        base_html = await page.content()
+        base_fp = structural_fingerprint(base_html)
+    except Exception as e:
+        log_fn(f"  ⚠ filter re-nav failed: {e}")
+        return [], "skip"
+
+    if not await _click_filter_chip(page, group["path"], li):
+        return [], "skip"
+    html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
+    if not changed or fp in seen_fps:
+        return [], "skip"
+
+    # SPA edge case: filter chip click doesn't change URL but may reveal a
+    # "+" loader under the new filtered state. Click it until the grid stops
+    # growing, so per-filter offers aren't truncated.
+    n_extra = await click_load_more_until_settled(page, log_fn=silent_log)
+    if n_extra:
+        try:
+            html = await page.content()
+            fp = structural_fingerprint(html)
+        except Exception:
+            pass
+        if fp in seen_fps:
+            return [], "skip"
+
+    seen_fps.add(fp)
+    if not _is_novel(html, seen_lines):
+        return [], "redundant"
+    out = [(page.url, html)]
+    log_fn(f"  🎛 filter [{gi}.{li}] '{label[:30]}' → new view"
+           + (f" (+{n_extra} load-more)" if n_extra else ""))
+
+    def keep(pairs):
+        for su, sh in pairs:
+            sfp = structural_fingerprint(sh)
+            if sfp not in seen_fps:
+                seen_fps.add(sfp)
+                if _is_novel(sh, seen_lines):
+                    out.append((su, sh))
+
+    # Paginate under this filtered state.
+    sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
+    keep(sub_url[1:])
+    if len(sub_url) == 1:
+        sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
+        keep(sub_click[1:])
+        for su, sh in await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log):
+            if _is_novel(sh, seen_lines):
+                out.append((su, sh))
+    return out, "novel"
+
+
 async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn,
                                   deadline=None, seen_lines=None):
     """
-    Discover filter chip groups on the current page, then for each chip:
-      1. Re-navigate to start_url (clean state).
-      2. Click the chip, settle on a new fingerprint.
-      3. Run URL-paging + click-paging + numbered-fp sweep under that state.
-    Returns list of (url, html) pairs for every NEW fingerprint encountered.
+    Discover filter chip groups on the current page, then run every chip in
+    its own fresh tab (up to `filter_parallel_tabs` at once; see _chip_view).
+    Intercepted API responses from chip views are not collected (the tabs
+    have no listener). Returns (url, html) pairs for every NEW view.
     """
     groups = await _discover_filter_groups(page)
     if not groups:
@@ -2166,83 +2269,57 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn,
     total_chips = sum(len(g.get("labels", [])) for g in groups)
     log_fn(f"  🔎 filter groups: {len(groups)} ({total_chips} chips)")
 
-    out = []
-    cap = CONFIG["max_filter_chips"]
-    tried = 0
-    silent_log = lambda _m: None   # noqa: E731
-
     if seen_lines is None:
         seen_lines = set()
-    for gi, g in enumerate(groups):
-        redundant = 0
-        for li, label in enumerate(g.get("labels", [])):
-            if redundant >= 3:
-                log_fn(f"  ⏭ filter group {gi}: 3 views in a row added nothing new, skipping the rest")
-                break
-            if tried >= cap:
-                log_fn(f"  ⏹ filter sweep cap reached ({cap})")
-                return out
+    cap = CONFIG["max_filter_chips"]
+    sem = asyncio.Semaphore(CONFIG["filter_parallel_tabs"])
+    redundant = defaultdict(int)
+    state = {"tried": 0, "cap": False, "late": False}
+    out = []
+
+    async def run(gi, li, label, group):
+        async with sem:
+            if redundant[gi] >= 3:
+                return
+            if state["tried"] >= cap:
+                state["cap"] = True
+                return
             if deadline and time.monotonic() > deadline:
-                log_fn("  ⏹ filter sweep stopped: page time budget used")
-                return out
-            tried += 1
-            try:
-                await page.goto(start_url, wait_until="domcontentloaded",
-                                timeout=CONFIG["page_timeout"])
-                await expand_initial(page, log_fn=silent_log)
-                base_html = await page.content()
-                base_fp = structural_fingerprint(base_html)
-            except Exception as e:
-                log_fn(f"  ⚠ filter re-nav failed: {e}")
-                continue
-
-            if not await _click_filter_chip(page, g["path"], li):
-                continue
-            html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
-            if not changed or fp in seen_fps:
-                continue
-
-            # SPA edge case: filter chip click doesn't change URL but
-            # may reveal a "+" loader under the new filtered state. Click
-            # it until the grid stops growing, so per-filter offers aren't
-            # truncated.
-            n_extra = await click_load_more_until_settled(page, log_fn=silent_log)
-            if n_extra:
+                state["late"] = True
+                return
+            state["tried"] += 1
+            async with _get_chip_tab_sem():
+                tab = None
                 try:
-                    html = await page.content()
-                    fp = structural_fingerprint(html)
-                except Exception:
-                    pass
-                if fp in seen_fps:
-                    continue
+                    tab = await _new_tab(page.context)
+                    views, status = await _chip_view(tab, gi, li, label, group, start_url,
+                                                     seen_fps, seen_lines, log_fn)
+                except Exception as e:
+                    log_fn(f"  ⚠ filter chip [{gi}.{li}] failed: {e}")
+                    return
+                finally:
+                    if tab is not None:
+                        try:
+                            await tab.close()
+                        except Exception:
+                            pass
+        if status == "novel":
+            redundant[gi] = 0
+            out.extend(views)
+        elif status == "redundant":
+            redundant[gi] += 1
 
-            seen_fps.add(fp)
-            if not _is_novel(html, seen_lines):
-                redundant += 1
-                continue
-            redundant = 0
-            out.append((page.url, html))
-            log_fn(f"  🎛 filter [{gi}.{li}] '{label[:30]}' → new view"
-                   + (f" (+{n_extra} load-more)" if n_extra else ""))
-
-            # Paginate under this filtered state.
-            sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
-            for su, sh in sub_url[1:]:
-                sfp = structural_fingerprint(sh)
-                if sfp not in seen_fps:
-                    seen_fps.add(sfp)
-                    if _is_novel(sh, seen_lines):
-                        out.append((su, sh))
-            if len(sub_url) == 1:
-                sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
-                for su, sh in sub_click[1:]:
-                    sfp = structural_fingerprint(sh)
-                    if sfp not in seen_fps:
-                        seen_fps.add(sfp)
-                        if _is_novel(sh, seen_lines):
-                            out.append((su, sh))
-                sub_sweep = await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log)
-                out.extend(sub_sweep)
+    await asyncio.gather(*(run(gi, li, label, g)
+                           for gi, g in enumerate(groups)
+                           for li, label in enumerate(g.get("labels", []))),
+                         return_exceptions=True)
+    if state["cap"]:
+        log_fn(f"  ⏹ filter sweep cap reached ({cap})")
+    if state["late"]:
+        log_fn("  ⏹ filter sweep stopped: page time budget used")
+    for gi, n in redundant.items():
+        if n >= 3:
+            log_fn(f"  ⏭ filter group {gi}: 3 views in a row added nothing new, rest skipped")
     return out
 
 
@@ -2684,7 +2761,8 @@ class URLCollector:
                 user_agent=CONFIG["user_agent"],
                 viewport={"width": 1366, "height": 900},
             )
-            tabs = [await ctx.new_page() for _ in range(CONFIG["parallel_tabs"])]
+            _guard_context(ctx)
+            tabs = [await _new_tab(ctx) for _ in range(CONFIG["parallel_tabs"])]
             workers = [asyncio.create_task(self.worker(i, tabs[i]))
                        for i in range(CONFIG["parallel_tabs"])]
             await asyncio.gather(*workers)
@@ -2901,7 +2979,8 @@ class Hydrator:
                 user_agent=CONFIG["user_agent"],
                 viewport={"width": 1366, "height": 900},
             )
-            tabs = [await ctx.new_page() for _ in range(CONFIG["parallel_tabs"])]
+            _guard_context(ctx)
+            tabs = [await _new_tab(ctx) for _ in range(CONFIG["parallel_tabs"])]
             workers = [asyncio.create_task(self.worker(i, tabs[i]))
                        for i in range(CONFIG["parallel_tabs"])]
             await asyncio.gather(*workers)

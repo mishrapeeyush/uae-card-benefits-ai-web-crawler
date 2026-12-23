@@ -67,6 +67,8 @@ three labels for `x.com.ae` style), so `www.emiratesnbd.com` accepts `lifestyle.
 
 **9. FIXED (2026-12-23, this branch) Offset-style paging advanced by 1. Reproduced (real browser).** `start`, `offset` and `from` were removed from `PAGE_PARAM_KEYS`; they are item offsets, not page numbers.
 
+**22. FIXED (2026-12-23, this branch) Popup windows piled up and filter sweeps were sequential and slow. Reproduced (real browser, lifestyle.emiratesnbd.com/en/deals).** The "+" clicks opened ~18 card-page windows per expansion; 146-173 were open after a sweep and re-navigations timed out at 25 s. Fixed by `_guard_context`/`_new_tab`; chips now run in parallel tabs. Probes: synthetic site 25.4 s sequential vs 14.5 s with 3 tabs, identical 27 offers, no leaked tabs, survives clicks that raise and a tiny budget; ENBD deals page 274 s -> 102 s with the same 427 unique text lines. Not verified: every ENBD chip (only 3 of 17 views were new content, the rest were judged redundant or stopped by the 3-in-a-row rule, which could end a group early).
+
 **10. FIXED (2026-12-23, this branch) Stage 2 reloaded and re-expanded pages Stage 1 had just expanded. Reproduced.** Cause: Stage 1 needs links, Stage 2 needs
 snapshots, and nothing was shared, so every extract URL Stage 1 visited (the seed and BOTH pages) went through the browser and `paginate_and_collect_html` twice.
 Now Stage 1 keeps their snapshots and API bucket and the Hydrator reuses them. Probe (local site, real Chromium, stubbed LLM): `/offers` loads 2 -> 1,
