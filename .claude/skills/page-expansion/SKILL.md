@@ -33,7 +33,7 @@ previous fingerprint and is stable for `pagination_stable_polls` (2) polls withi
 
 ## Page snapshot (`build_page_snapshot`)
 
-Removes script/style/noscript/header/footer/nav/aside, then takes text from `main`, else `article`, else `body`, capped at 50,000 chars.
+Removes script/style/noscript/header/footer/nav/aside, then takes text from `main`, else `article`, else `body`, capped at `snapshot_text_cap` (500,000 chars; sent to the LLM in 50,000-char chunks, see `extraction-card-attribution`).
 Also collects up to 15 headings per level h1-h4, 20 non-logo images and 20 CTA links ("shop now", "redeem", "view details", ...); the extractor prompt
 uses the first 30 headings, 20 images and 20 CTA links.
 

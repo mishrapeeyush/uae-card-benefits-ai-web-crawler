@@ -32,14 +32,11 @@ the API exposes `card_name` and `card_filter` as separate optional fields (`api.
 `Gold`, `Platinum` and empty-card records: all three came out hydrated with `card_id=card-1`. With `card_filter="Platinum"` the Gold record was dropped.
 Fix: in the API default `card_filter = card_name` when empty, or drop records whose non-empty `card_name` does not match the request card.
 
-**3. Silent loss of offers on large pages. Reproduced.**
-- Input: `build_page_snapshot` truncates page text to `snapshot_text_cap` 50,000 chars (`scrap.py:159`, `:2403`; the prompt cuts again at `:594`).
-  Probe: a `<main>` with about 190,000 chars of 5,000 offers gave a 50,000-char snapshot that contained the first offer and not the last.
-- Output: `extractor_max_tokens` is 32,000 (`:171`). Probe: a truncated JSON reply raises `JSONDecodeError` in `parse_json`; `extract_with_llm` catches every
-  exception (`:717-719`) and returns `[]`, so that snapshot yields no records. By code: there is no retry on this path.
-- A Load-More page expanded to many cards is one snapshot (`paginate_and_collect_html` returns the DOM after expansion). Not verified: how often real
-  pages reach either cap (grep a real run log for `extraction failed`).
-- Fix: chunk snapshots by container or card boundary; retry a parse failure with a split chunk; add a `partial` flag to `stats`.
+**3. FIXED (2026-12-23, this branch) Silent loss of offers on large pages. Reproduced.** Was: text cut to 50,000 chars and a truncated JSON reply returned `[]`
+with no retry. Now `extract_with_llm` chunks the text and halves a failing chunk (see `extraction-card-attribution`). Probe with a stubbed LLM: a 449,000-char
+page with 5,000 offers gave 5,000/5,000 unique records in 10 calls; with the stub failing any call over 400 offers, still 5,000/5,000 in 28 calls. Remaining:
+pages over `extract_max_chunks` x 50,000 chars still lose the tail (logged); the Load-More page expanded into one snapshot is unchanged; not verified against
+a real model or a real large page.
 
 **4. No budget, deadline or concurrency limit. By code.**
 - Caps from `CONFIG`: `max_pagination_pages` 1000 (`:143`), `max_numbered_sweep` 1000 (`:151`), `max_filter_chips` 60 (`:150`, a separate count in each of the
@@ -73,8 +70,11 @@ terms/description digest.
 `offset=0,1,2,3,4,5` and kept going until the cap (lowered to 6 for the probe). With the default cap the same loop would run up to 1000 pages (by code).
 Fix: infer the page size from the item count or drop those keys.
 
-**10. The full pagination/filter engine runs twice per page. By code.** Stage 1 calls `paginate_and_collect_html` without `skip_filter_enum` (`:2478`);
-Stage 2 repeats it (`:2664`). Stage 1 only needs links. Fix: a light mode for Stage 1, or reuse its snapshots.
+**10. FIXED (2026-12-23, this branch) Stage 2 reloaded and re-expanded pages Stage 1 had just expanded. Reproduced.** Cause: Stage 1 needs links, Stage 2 needs
+snapshots, and nothing was shared, so every extract URL Stage 1 visited (the seed and BOTH pages) went through the browser and `paginate_and_collect_html` twice.
+Now Stage 1 keeps their snapshots and API bucket and the Hydrator reuses them. Probe (local site, real Chromium, stubbed LLM): `/offers` loads 2 -> 1,
+identical records before and after. Remaining: LEAF-only pages are still visited once in Stage 2 only (correct); `paginate_and_collect_html` still probes `?page=2`
+on every page, including detail pages (seen as `/o/N?page=2` hits).
 
 **11. Router edge cases. Partly reproduced.**
 - Reproduced: `llm_classify_urls` keeps a key the model invented (`https://x.com/INVENTED` came back as `LEAF` alongside the real URLs); on an LLM error every

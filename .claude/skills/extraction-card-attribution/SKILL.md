@@ -8,10 +8,14 @@ description: Use when changing the LLM prompts, SCHEMA_DESC or EMPTY_RECORD, car
 ## Prompt and parsing
 
 - System prompt `EXTRACTOR_SYSTEM` + `SCHEMA_DESC`. User block: goal, optional card-filter block, optional loyalty block, URL, card-context
-  block, page title, page text (capped 50,000 chars), 30 headings, 20 images, 20 CTA links, up to 5 intercepted API payloads cut to 6,000 chars.
+  block, page title, page text (one chunk of up to `extract_chunk_chars` 50,000 chars; see below), 30 headings, 20 images, 20 CTA links, up to 5 intercepted API payloads cut to 6,000 chars.
 - If the DOM call yields nothing and API data exists, one retry with an API-only prompt (12,000 chars of API data).
 - `parse_json` strips code fences and takes the first `{`/`[` to the last `]`/`}`. A reply cut off at `extractor_max_tokens` (32,000) is invalid
-  JSON; `extract_with_llm` catches every exception, logs it and returns `[]` for that snapshot with no retry.
+  JSON.
+- `extract_with_llm` is a wrapper: it splits the snapshot text (`snapshot_text_cap` 500,000 stored) into `extract_chunk_chars` pieces with 500 chars of
+  overlap (`_split_text`), at most `extract_max_chunks` (10; the tail beyond is dropped and logged). Each chunk is one `_extract_once` call, which returns
+  `None` on any exception or bad JSON; the wrapper then halves that chunk and retries (depth 2, chunks under 4,000 chars are given up and logged).
+  API data goes to the first chunk only. Overlap duplicates are removed later by `record_hash`.
 - Model for router and extractor: `grok-4-1-fast-reasoning` through the OpenAI client at `https://api.x.ai/v1`.
 
 ## Schema

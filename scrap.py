@@ -156,7 +156,9 @@ CONFIG = {
     "load_more_wait_ms":           900,
     "load_more_growth_tolerance":  100,    # body.innerText delta to count as "grew"
 
-    "snapshot_text_cap":           50000,
+    "snapshot_text_cap":           500000,  # stored per snapshot; sent to the LLM in chunks
+    "extract_chunk_chars":         50000,   # one extractor call per chunk of this size
+    "extract_max_chunks":          10,      # beyond this the tail is dropped and logged
 
     "router_model":         "grok-4-1-fast-reasoning",
     "router_batch_size":    25,
@@ -475,11 +477,14 @@ def _card_matches_filter(card_name, card_filter):
     return bool(a) and (a == b or b in a or a in b)
 
 
-def extract_with_llm(url, snapshot, query,
-                     page_card_hints, all_input_cards, fanout_mode,
-                     log_fn, card_filter="",
-                     program_name="", tier=""):
+def _extract_once(url, snapshot, query,
+                  page_card_hints, all_input_cards, fanout_mode,
+                  log_fn, card_filter="",
+                  program_name="", tier=""):
     """
+    One extractor call over snapshot["text"]. Returns None when the call or
+    its JSON failed (so the caller can retry on smaller text), else records.
+
     Hybrid extraction: DOM text + intercepted API data + card context.
 
     v6: card_name is handled in two phases.
@@ -591,7 +596,7 @@ URL: {url}
 Page title: {snapshot.get('title', '')}
 
 Main text (from DOM):
-{snapshot.get('text', '')[:CONFIG.get('snapshot_text_cap', 50000)]}
+{snapshot.get('text', '')}
 
 Headings:
 {json.dumps(snapshot.get('headings', [])[:30], ensure_ascii=False)}
@@ -715,7 +720,61 @@ Return JSON: {{"records": [ ... ]}}
 
     except Exception as e:
         log_fn(f"  ⚠ extraction failed for {url[:80]}: {e}")
-        return []
+        return None
+
+
+def _split_text(text, size, overlap=500):
+    """Cut text into <= size pieces on whitespace; consecutive pieces overlap
+    so an offer straddling a cut appears whole in one of them."""
+    if len(text) <= size:
+        return [text]
+    parts, start = [], 0
+    while start < len(text):
+        end = min(start + size, len(text))
+        if end < len(text):
+            cut = text.rfind(" ", start + size // 2, end)
+            end = cut if cut > 0 else end
+        parts.append(text[start:end])
+        if end >= len(text):
+            break
+        start = max(end - overlap, start + 1)
+    return parts
+
+
+def extract_with_llm(url, snapshot, query,
+                     page_card_hints, all_input_cards, fanout_mode,
+                     log_fn, card_filter="",
+                     program_name="", tier=""):
+    """Extract records from a snapshot of any size: the text is sent in
+    chunks, and a chunk whose call or JSON fails is halved and retried, so
+    a long page no longer silently yields nothing. Duplicates produced by
+    chunk overlap are removed later by record_hash."""
+    chunks = _split_text(snapshot.get("text", ""), CONFIG["extract_chunk_chars"])
+    if len(chunks) > CONFIG["extract_max_chunks"]:
+        log_fn(f"  ⚠ {url[:80]}: {len(chunks)} chunks, only the first "
+               f"{CONFIG['extract_max_chunks']} are extracted")
+        chunks = chunks[:CONFIG["extract_max_chunks"]]
+
+    def run(text, api_data, depth):
+        snap = {**snapshot, "text": text, "api_data": api_data}
+        got = _extract_once(url, snap, query, page_card_hints, all_input_cards,
+                            fanout_mode, log_fn, card_filter, program_name, tier)
+        if got is not None:
+            return got
+        if depth >= 2 or len(text) < 4000:
+            log_fn(f"  ⚠ {url[:80]}: chunk of {len(text)} chars lost after retries")
+            return []
+        half = len(text) // 2
+        cut = text.rfind(" ", 0, half + 500)
+        cut = cut if cut > 0 else half
+        log_fn(f"  🔁 retrying {len(text)}-char chunk as two halves")
+        return (run(text[:cut + 500], [], depth + 1)
+                + run(text[max(cut - 500, 0):], [], depth + 1))
+
+    out = []
+    for i, ch in enumerate(chunks):
+        out.extend(run(ch, snapshot.get("api_data", []) if i == 0 else [], 0))
+    return out
 
 
 # ========================= HELPERS =========================
@@ -2425,6 +2484,11 @@ class URLCollector:
         self.discovered = {}     # norm_url -> {"url":..., "text":..., "found_on":...}
         self.url_to_cards = defaultdict(set)  # norm_url -> {card_name, ...}
         self.dlock = asyncio.Lock()
+        # Stage 1 fills `extract_urls` (shared set); pages in it are Stage 2
+        # inputs, so their snapshots are kept here and Stage 2 skips the
+        # second browser visit.
+        self.extract_urls = set()
+        self.snapshots = {}      # norm_url -> ([(page_url, snapshot)], api_bucket)
 
     async def try_visit(self, url):
         n = norm_url(url)
@@ -2475,6 +2539,12 @@ class URLCollector:
                 except PWTimeout:
                     pass
                 pages_html = await paginate_and_collect_html(page, url, log)
+                if norm_url(url) in self.extract_urls and pages_html:
+                    self.snapshots[norm_url(url)] = (
+                        [(_u, build_page_snapshot(BeautifulSoup(_h, "html.parser"), _u))
+                         for _u, _h in pages_html],
+                        list(api_bucket),
+                    )
                 for _url, html in pages_html:
                     soup = BeautifulSoup(html, "html.parser")
                     for item in extract_links_with_context(soup, _url):
@@ -2528,13 +2598,15 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
     """
     seeds: [(url, card_name), ...]
     Returns (extract_urls_sorted, branch_urls_sorted, url_to_cards_dict,
-             leaf_only_urls_set) — leaf_only is the subset of extract_urls
+             leaf_only_urls_set, snapshots) — leaf_only is the subset of extract_urls
              that were classified strictly LEAF (not BOTH). Used by the
              Hydrator to skip filter/checkbox enumeration on detail pages.
+             snapshots holds the page snapshots of extract URLs Stage 1
+             already visited, so the Hydrator does not load them again.
     """
     collector = URLCollector(seeds, query)
     classifications = {}
-    extract_urls = set()
+    extract_urls = collector.extract_urls
     branch_urls = set()
 
     # Initial seed → queue (each seed is its own card)
@@ -2578,7 +2650,8 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
 
     url_to_cards = {k: sorted(v) for k, v in collector.url_to_cards.items()}
     leaf_only = {norm_url(u) for u, c in classifications.items() if c == "LEAF"}
-    return sorted(extract_urls), sorted(branch_urls), url_to_cards, leaf_only
+    kept = {n: v for n, v in collector.snapshots.items() if n in extract_urls}
+    return sorted(extract_urls), sorted(branch_urls), url_to_cards, leaf_only, kept
 
 
 # ========================= STAGE 2: HYDRATE =========================
@@ -2587,7 +2660,7 @@ class Hydrator:
     def __init__(self, urls, query, url_to_cards,
                  all_input_cards, fanout_mode, card_filter="",
                  program_name="", tier="",
-                 hydration_opts=None, leaf_only_urls=None):
+                 hydration_opts=None, leaf_only_urls=None, preloaded=None):
         self.urls = urls
         self.query = query
         self.url_to_cards = url_to_cards      # norm_url -> [card_name,...]
@@ -2599,6 +2672,8 @@ class Hydrator:
         # Set of norm_url() values classified strictly as LEAF (not BOTH).
         # Used to skip filter/checkbox enumeration on detail pages.
         self.leaf_only_urls = leaf_only_urls or set()
+        # norm_url -> ([(page_url, snapshot)], api_bucket) from Stage 1
+        self.preloaded = preloaded or {}
         # When provided, each record is mapped to the Benefits Go-struct
         # shape *before* being written to output.json — so the on-disk
         # file matches the API response format exactly. Dedup still runs
@@ -2648,21 +2723,29 @@ class Hydrator:
             api_bucket = []
             listener = attach_api_listeners(page, api_bucket, log)
             try:
-                await page.goto(url, wait_until="domcontentloaded",
-                                timeout=CONFIG["page_timeout"])
-                try:
-                    await page.wait_for_load_state("networkidle",
-                                                   timeout=CONFIG["idle_timeout"])
-                except PWTimeout:
-                    pass
+                cached = self.preloaded.pop(norm_url(url), None)
+                if cached:
+                    snaps, api_bucket = cached
+                    log(f"  ♻ reusing {len(snaps)} snapshot(s) from Stage 1, no second visit")
+                else:
+                    await page.goto(url, wait_until="domcontentloaded",
+                                    timeout=CONFIG["page_timeout"])
+                    try:
+                        await page.wait_for_load_state("networkidle",
+                                                       timeout=CONFIG["idle_timeout"])
+                    except PWTimeout:
+                        pass
                 # LEAF pages (a page about ONE specific deal) never have a
                 # filter sidebar to enumerate — skip that whole step so we
                 # don't waste minutes re-clicking checkboxes on /offer-
                 # details pages. BRANCH/BOTH still get full filter enum.
-                skip_enum = norm_url(url) in (self.leaf_only_urls or set())
-                pages_html = await paginate_and_collect_html(
-                    page, url, log, skip_filter_enum=skip_enum,
-                )
+                if not cached:
+                    skip_enum = norm_url(url) in (self.leaf_only_urls or set())
+                    pages_html = await paginate_and_collect_html(
+                        page, url, log, skip_filter_enum=skip_enum,
+                    )
+                    snaps = [(u, build_page_snapshot(BeautifulSoup(h, "html.parser"), u))
+                             for (u, h) in pages_html]
                 if api_bucket:
                     log(f"  ⚡ {len(api_bucket)} API response(s) captured")
 
@@ -2672,9 +2755,7 @@ class Hydrator:
                 # Was serial → on a 33-snapshot offers page this single
                 # change cuts ~5min/URL to ~30-60s/URL.
                 sem = _get_extract_sem()
-                async def _extract_one(page_url, html):
-                    soup = BeautifulSoup(html, "html.parser")
-                    snap = build_page_snapshot(soup, page_url)
+                async def _extract_one(page_url, snap):
                     snap["api_data"] = api_bucket
                     async with sem:
                         return await asyncio.to_thread(
@@ -2684,7 +2765,7 @@ class Hydrator:
                             self.program_name, self.tier,
                         )
                 snap_results = await asyncio.gather(
-                    *(_extract_one(u, h) for (u, h) in pages_html),
+                    *(_extract_one(u, sn) for (u, sn) in snaps),
                     return_exceptions=True,
                 )
                 all_records = []
@@ -2696,7 +2777,7 @@ class Hydrator:
 
                 if all_records:
                     written = await self.append_records(all_records)
-                    log(f"  → +{written} new records from {len(pages_html)} page(s) "
+                    log(f"  → +{written} new records from {len(snaps)} page(s) "
                         f"(total {self.count})")
             except Exception as e:
                 log(f"[H{wid}] ✗ {e}")
@@ -2804,12 +2885,13 @@ async def run_scrape(*, seeds, query, output_dir=None,
                 + (" (inclusive lower tiers)" if tier else ""))
 
         # ---- STAGE 1 ----
+        preloaded = {}
         leaf_only_set = set()  # strictly-LEAF urls (vs BOTH); used to skip
                                # filter enum on detail pages in Stage 2.
         if not skip_crawl:
             log(f"\n{'=' * 60}\nSTAGE 1: CRAWL + CLASSIFY\n{'=' * 60}")
             log(f"Query:  {query}")
-            leaf_urls, branch_urls, url_to_cards, leaf_only_set = await stage1_crawl_and_classify(
+            leaf_urls, branch_urls, url_to_cards, leaf_only_set, preloaded = await stage1_crawl_and_classify(
                 seeds, query, max_iterations=max_iterations,
             )
             (output_dir / CONFIG["leaf_file"]).write_text(
@@ -2848,7 +2930,8 @@ async def run_scrape(*, seeds, query, output_dir=None,
                            card_filter=card_filter,
                            program_name=program_name, tier=tier,
                            hydration_opts=hydration_opts,
-                           leaf_only_urls=leaf_only_set)
+                           leaf_only_urls=leaf_only_set,
+                           preloaded=preloaded)
             await hyd.run()
             log(f"✓ Stage 2 done. {hyd.count} records → {out_path('output_file')}")
 

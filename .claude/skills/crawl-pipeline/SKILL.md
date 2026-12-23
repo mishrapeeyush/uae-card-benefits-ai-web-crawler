@@ -21,12 +21,16 @@ jobs in one process get separate files, logs and stats. Shared across jobs: the 
   makes every URL in it `BOTH`; URLs the model did not return also default to `BOTH`.
 - `LEAF`/`BOTH` join the extract set. `BRANCH`/`BOTH` that are unvisited are re-queued, capped at 50 per iteration. The seed URL is
   always in the extract set. The loop ends when nothing new is discovered or no branches remain.
+- While crawling, a visited page that is already in the extract set (the seed, and BOTH pages) has its page snapshots and API bucket kept in
+  `URLCollector.snapshots`; `stage1_crawl_and_classify` returns them as its 5th value and `run_scrape` hands them to the `Hydrator`.
+  Not persisted, so `--skip-crawl` reruns do not have them.
 - Writes `urls_leaf.json`, `urls_branch.json`, `urls_cards_map.json` and `urls_leaf_only.json` (strictly-LEAF URLs) into the job dir;
   `--skip-crawl` reruns read them back.
 
 ## Stage 2: hydrate (`Hydrator`)
 
-- Reopens every extract URL in a fresh browser (12 tabs) and runs `paginate_and_collect_html` again; strictly-LEAF URLs skip filter
+- Reopens every extract URL in a fresh browser (12 tabs) and runs `paginate_and_collect_html`, except URLs whose snapshots Stage 1 already
+  kept (`Hydrator.preloaded`, popped on use; log line `reusing N snapshot(s) from Stage 1`); strictly-LEAF URLs skip filter
   enumeration. Then one `extract_with_llm` call per page snapshot (see `extraction-card-attribution`), concurrent behind `_extract_sem`.
   JSON API responses intercepted while the page loads (URL contains a deal/offer/promo-style keyword, max 20) are shared by every
   snapshot of that URL.
