@@ -2,8 +2,8 @@
 
 Python service (FastAPI + Playwright + xAI Grok) that crawls a bank or loyalty-program offers site, classifies links and extracts offers with an
 LLM, and returns records shaped like the Go `Benefits` struct, optionally backfilled with lat/long from Serper, with a check that the scraped merchant image opens and is not black. Exposed as an
-async job API (`api.py`) and a CLI (`scrap.py`). Files: `scrap.py` (whole engine, ~3,070 lines), `api.py`, `serper.py`, `imagecheck.py`, `validate.py` (stale,
-unused), `_test_api.py`, `Dockerfile`, `docker-compose.yml`.
+async job API (`api.py`) and a CLI (`scrap.py`). Files: `scrap.py` (whole engine, ~3,070 lines), `api.py`, `serper.py`, `imagecheck.py`,
+`_test_api.py`, `Dockerfile`, `docker-compose.yml`.
 
 ## Git workflow
 

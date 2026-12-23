@@ -57,8 +57,8 @@ runs its `CancelledError` handler (`:274-281`), whose `_write_state` does `mkdir
 DELETE, present 0.5 s later with status `failed`; three such dirs were left in the temp dir by my own probes. Fix: skip the write when the job was
 deleted, or write only if the dir still exists.
 
-**6. `headless` and `max_pagination` are no-ops. Reproduced.** `run_scrape` (`scrap.py:2757-2792`) accepts both and never uses them (a grep shows the only
-uses of `headless` and `max_pagination_pages` read `CONFIG`); `api.py:327-328` is an `if ...: pass`. A stubbed run received `headless=True`. Do not fix by
+**6. `headless` and `max_pagination` are no-ops. Reproduced.** `run_scrape` (`scrap.py:2757`) accepts both and never uses them (a grep shows the only
+uses of `headless` and `max_pagination_pages` read `CONFIG`); the former `pass` stubs for `max_pagination` in `api.py` and `scrap.py` were removed 2026-12-23. A stubbed run received `headless=True`. Do not fix by
 mutating global `CONFIG` per job.
 
 **7. Dedup collapses distinct offers. Reproduced.** `record_hash` (`:745`) is card|merchant|title|value. Same merchant, title and value with different
@@ -114,15 +114,14 @@ way, and a `--skip-crawl` rerun truncates the file at construction. Fix: JSONL, 
 
 ## Low
 
-18. `validate.py` is dead: not imported anywhere and not in the Dockerfile or compose; it reads `deals_output.json`, tells you to run `scraper.py`, and its
-    schema lacks `card_name` and `valid_*` (read from the file). Delete or update.
+18. FIXED (2026-12-23): `validate.py` deleted (dead: not imported, not in Dockerfile or compose).
 19. The loyalty prompt says `merchant    = the venue/partner` (`scrap.py:542`) but the schema field is `merchant_name`. By code, a `merchant` key is dropped by
     the `EMPTY_RECORD` allow-list and `_derive_merchant` falls back to the title. Not verified against a real model.
 20. `SKIP` regex (`:186`): `.docx` is not skipped while `.doc` is; `/registered-merchants` and `/login-offers` are skipped; the `^#` alternative returned
     False on `https://x.com/#a` (all reproduced).
 21. Hygiene (each checked in the files): tracebacks are returned to clients (`api.py:288`, `:365-370`); the Dockerfile has no `USER` directive, so the
-    container runs as root; `requirements.txt` uses `>=` everywhere; `@app.on_event("startup")` emits FastAPI's deprecation warning on import; dead code:
-    `fanned` (`scrap.py:710`) and the `pass` blocks (`api.py:327-328`, `scrap.py:2788-2792`); the CLI passes no `hydration_opts`, so it never runs Serper; there
+    container runs as root; `requirements.txt` uses `>=` everywhere; `@app.on_event("startup")` emits FastAPI's deprecation warning on import; dead code
+    (`fanned`, the two `max_pagination` `pass` blocks, unused test imports) was removed 2026-12-23; the CLI passes no `hydration_opts`, so it never runs Serper; there
     is no README; `scrap.py` is 3,074 lines with inline browser JS.
 
 ## Suggested order

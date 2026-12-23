@@ -323,9 +323,6 @@ async def scrape(req: ScrapeRequest) -> Any:
                             detail=f"fanout_mode must be 'all_input' or 'crawl_set', "
                                    f"got {req.fanout_mode!r}")
 
-    if req.max_pagination is not None and req.max_pagination != scrap.CONFIG["max_pagination_pages"]:
-        pass
-
     hydration_opts = dict(
         card_id     = req.card_id,
         bank_id     = req.bank_id,

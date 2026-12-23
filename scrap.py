@@ -707,7 +707,6 @@ Return JSON: {{"records": [ ... ]}}
             cleaned = _clean_and_fanout(records2, url)
 
         # Log a fan-out summary so the user can audit it
-        fanned = sum(1 for r in cleaned if r.get("card_name") in (all_input_cards or set()))
         log_fn(f"  ✓ extracted {len(cleaned)} records from {url[:80]}"
                + (" [+API]" if api_data else "")
                + (f" (fan-out across {len(all_input_cards)} cards)"
@@ -2784,12 +2783,6 @@ async def run_scrape(*, seeds, query, output_dir=None,
     job_stats = {"router_calls": 0, "extractor_calls": 0,
                  "in_tokens": 0, "out_tokens": 0}
     _llm_stats_var.set(job_stats)
-
-    if max_pagination is not None:
-        # CONFIG is module-global so we don't mutate it here; pass via param
-        # path instead. For now this is a soft override — if you need
-        # per-job pagination caps the CLI flag is the only consumer.
-        pass
 
     log_fp = open(output_dir / CONFIG["log_file"], "w", encoding="utf-8")
     _log_fp_var.set(log_fp)
