@@ -8,10 +8,14 @@ description: Use when changing the LLM prompts, SCHEMA_DESC or EMPTY_RECORD, car
 ## Prompt and parsing
 
 - System prompt `EXTRACTOR_SYSTEM` + `SCHEMA_DESC`. User block: goal, optional card-filter block, optional loyalty block, URL, card-context
-  block, page title, page text (capped 50,000 chars), 30 headings, 20 images, 20 CTA links, up to 5 intercepted API payloads cut to 6,000 chars.
+  block, page title, page text (one chunk of up to `extract_chunk_chars` 50,000 chars; see below), 30 headings, 20 images, 20 CTA links, up to 5 intercepted API payloads cut to 6,000 chars.
 - If the DOM call yields nothing and API data exists, one retry with an API-only prompt (12,000 chars of API data).
 - `parse_json` strips code fences and takes the first `{`/`[` to the last `]`/`}`. A reply cut off at `extractor_max_tokens` (32,000) is invalid
-  JSON; `extract_with_llm` catches every exception, logs it and returns `[]` for that snapshot with no retry.
+  JSON.
+- `extract_with_llm` is a wrapper: it splits the snapshot text (`snapshot_text_cap` 500,000 stored) into `extract_chunk_chars` pieces with 500 chars of
+  overlap (`_split_text`), at most `extract_max_chunks` (10; the tail beyond is dropped and logged). Each chunk is one `_extract_once` call, which returns
+  `None` on any exception or bad JSON; the wrapper then halves that chunk and retries (depth 2, chunks under 4,000 chars are given up and logged).
+  API data goes to the first chunk only. Overlap duplicates are removed later by `record_hash`.
 - Model for router and extractor: `grok-4-1-fast-reasoning` through the OpenAI client at `https://api.x.ai/v1`.
 
 ## Schema
@@ -28,9 +32,12 @@ source hostname, else `"Unknown"`.
 2. Python fans out empty ones (`_fanout_universe_for`), first match wins: `card_filter` (just that card); `crawl_set` mode with page hints (the cards whose
    crawl reached the URL); all input cards; page hints; `[""]`. Checked with a stubbed model: with no input cards the hints are used, with neither the
    card is `""`.
-3. `card_filter` is a case-insensitive substring match in either direction (`_card_matches_filter`). It drops records the model tied to a
-   different card. **Without `card_filter`, explicit other-card records are kept**, and the API's `_hydrate_one` stamps the single request
-   `card_id` on every record regardless of `card_name` (`known-issues` 2).
+3. `card_filter` drops records the model tied to a different card. `run_scrape` sets it to the card name automatically when the request has exactly
+   one card and no explicit `card_filter` (which is the bnfits payload), so another card's deal is no longer stamped with this card's id. Matching
+   (`_card_matches_filter`) compares word sets, ignoring "credit card", "the", "by", "and" and word order; one name's words must all be inside the other's
+   (`Solitaire` ~ `Mashreq Solitaire Credit Card`, `Visa Infinite` ~ `Infinite Visa`; `Emirates NBD Platinum` !~ `Emirates NBD Visa Infinite`). Deals naming
+   no card are kept and fanned out to the request card. The router also gets the target card and marks other cards' own pages IGNORE (`llm_classify_urls`).
+   Multi-card seeds without a filter keep the old behaviour (`known-issues` 2).
 4. `program_name` and `tier` add a loyalty block with a broad definition of "benefit" (experiences, redemptions, tier perks, earn
    accelerators) and, for a tier, an inclusive lower-tier rule. Tier filtering is done only by the model; Python never re-checks it.
    The loyalty block names the field `merchant` where the schema field is `merchant_name`.

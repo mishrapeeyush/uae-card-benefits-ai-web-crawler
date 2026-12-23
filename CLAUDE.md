@@ -1,13 +1,13 @@
 # benefits-ai-crawler
 
 Python service (FastAPI + Playwright + xAI Grok) that crawls a bank or loyalty-program offers site, classifies links and extracts offers with an
-LLM, and returns records shaped like the Go `Benefits` struct, optionally backfilled with lat/long and merchant images from Serper. Exposed as an
-async job API (`api.py`) and a CLI (`scrap.py`). Files: `scrap.py` (whole engine, ~3,070 lines), `api.py`, `serper.py`, `validate.py` (stale,
-unused), `_test_api.py`, `Dockerfile`, `docker-compose.yml`.
+LLM, and returns records shaped like the Go `Benefits` struct, optionally backfilled with lat/long from Serper, with a check that the scraped merchant image opens and is not black. Exposed as an
+async job API (`api.py`) and a CLI (`scrap.py`). Files: `scrap.py` (whole engine, ~3,070 lines), `api.py`, `serper.py`, `imagecheck.py`,
+`_test_api.py`, `Dockerfile`, `docker-compose.yml`.
 
 ## Git workflow
 
-- Remote is **GitHub** (`mishrapeeyush/uae-cards-benefits-ai-web-crawler-`), default branch `main`. Work on a branch, push it, open a PR into
+- Remote is **GitHub** (`mishrapeeyush/uae-card-benefits-ai-web-crawler`), default branch `main`. Work on a branch, push it, open a PR into
   `main`; history shows branch -> PR -> `Merge pull request #N`. Never push directly to `main`.
 - Do not commit or push unless asked, and get a fresh go-ahead for every push.
 - Keep PR diffs minimal. Verify locally, but do not commit throwaway tests, probe scripts or dummy files.
@@ -46,7 +46,9 @@ with the Skill tool **before** working in its area, and reload it if the code ch
 | `page-expansion` | pagination, load-more, filters, fingerprints, link filtering, browser-side JS |
 | `extraction-card-attribution` | prompts, schema, `card_name` fan-out, `card_filter`, tier, dates, `_hydrate_one` |
 | `scrape-api` | `api.py` routes, request fields, job state, cancel/delete |
-| `serper-enrichment` | `serper.py`, geo and image backfill, blocklist |
+| `serper-enrichment` | `serper.py`, geo backfill, self-referential skip |
+| `image-check` | `imagecheck.py`, `image_ok`, merchant image validation |
+| `bnfits-integration` | what the Go consumer `on-demand-bnfits` does with our output; image generation, dedup and persistence live there |
 | `docker-deploy` | Dockerfile, compose, requirements, env, limits |
 | `testing` | writing or running tests, probing a bug, reporting what was verified |
 | `known-issues` | before changing behaviour, fixing a bug, reviewing, or when output is missing, wrong or costly |

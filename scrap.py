@@ -68,6 +68,7 @@ import re
 import sys
 import tempfile
 import time
+import weakref
 from datetime import datetime, timezone
 from collections import defaultdict
 from pathlib import Path
@@ -100,6 +101,45 @@ def _get_extract_sem():
     if _extract_sem is None:
         _extract_sem = asyncio.Semaphore(CONFIG.get("llm_extract_concurrency", 8))
     return _extract_sem
+
+
+# Process-wide cap on extra tabs opened by filter sweeps, across all pages
+# and jobs (each tab is a full page in Chromium).
+_chip_tab_sem: "asyncio.Semaphore | None" = None
+
+
+def _get_chip_tab_sem():
+    global _chip_tab_sem
+    if _chip_tab_sem is None:
+        _chip_tab_sem = asyncio.Semaphore(CONFIG["filter_tabs_total"])
+    return _chip_tab_sem
+
+
+_owned_tabs = weakref.WeakSet()   # pages we opened on purpose
+
+
+async def _new_tab(ctx):
+    pg = await ctx.new_page()
+    _owned_tabs.add(pg)
+    return pg
+
+
+def _guard_context(ctx):
+    """Close every page in `ctx` that we did not open ourselves: windows a
+    click opens (target=_blank, window.open) pile up (146 seen on one bank
+    page after its "+" clicks) and slow every later navigation. Catches
+    popups even after their opener tab has closed."""
+    async def close_stray(pg):
+        await asyncio.sleep(0.3)     # let _new_tab register an own page first
+        if pg in _owned_tabs:
+            return
+        for _ in range(4):           # a page still being created can refuse the first close
+            try:
+                await pg.close()
+                return
+            except Exception:
+                await asyncio.sleep(0.5)
+    ctx.on("page", lambda pg: asyncio.ensure_future(close_stray(pg)))
 
 
 def get_output_dir():
@@ -148,6 +188,9 @@ CONFIG = {
 
     "enable_filter_enum":          True,   # iterate filter chips/tabs per page
     "max_filter_chips":            60,     # hard cap on chips clicked per page
+    "filter_parallel_tabs":        3,      # filter chips per page run in this many fresh tabs at once
+    "filter_tabs_total":           6,      # ...and at most this many such tabs process-wide
+    "page_expand_budget_s":        240,    # per page: filter/checkbox sweeps stop starting new clicks after this
     "max_numbered_sweep":          1000,   # iteration cap for elided-pager walk
 
     # Load-more loop: keep clicking '+' / Load-More until body text stops
@@ -156,7 +199,9 @@ CONFIG = {
     "load_more_wait_ms":           900,
     "load_more_growth_tolerance":  100,    # body.innerText delta to count as "grew"
 
-    "snapshot_text_cap":           50000,
+    "snapshot_text_cap":           500000,  # stored per snapshot; sent to the LLM in chunks
+    "extract_chunk_chars":         50000,   # one extractor call per chunk of this size
+    "extract_max_chunks":          10,      # beyond this the tail is dropped and logged
 
     "router_model":         "grok-4-1-fast-reasoning",
     "router_batch_size":    25,
@@ -370,13 +415,18 @@ Return ONLY a JSON object mapping each input URL string to its classification.
 """
 
 
-async def llm_classify_urls(query, url_items, log_fn):
+async def llm_classify_urls(query, url_items, log_fn, card_filter=""):
     result = {}
     bs = CONFIG["router_batch_size"]
     for i in range(0, len(url_items), bs):
         batch = url_items[i:i + bs]
+        card_line = (
+            f"Target card: \"{card_filter}\". Classify IGNORE any URL or link text that is "
+            f"clearly about a DIFFERENT specific card product (another card's own page or "
+            f"offers). Keep general offer listings, merchant/offer detail pages, and pages "
+            f"for the target card.\n\n" if card_filter else "")
         prompt = (
-            f"User is looking for: {query}\n\n"
+            f"User is looking for: {query}\n\n{card_line}"
             f"Classify each URL:\n"
             f"{json.dumps(batch, ensure_ascii=False, indent=2)}\n\n"
             f"Return a JSON object mapping url -> LEAF|BRANCH|BOTH|IGNORE."
@@ -465,21 +515,34 @@ def _build_card_context_block(page_card_hints, all_input_cards):
 {hint_line}"""
 
 
+_CARD_FILLER = {"credit", "card", "cards", "the", "by", "and", "&"}
+
+
+def _card_tokens(name):
+    return {t for t in re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).split()
+            if t not in _CARD_FILLER}
+
+
 def _card_matches_filter(card_name, card_filter):
-    """Case-insensitive substring match — tolerates filter='Solitaire'
-    vs LLM-emitted card_name='Mashreq Solitaire Credit Card'."""
+    """Match on word sets, ignoring 'credit card' filler and word order:
+    one name's words must all appear in the other's. Tolerates
+    filter='Solitaire' vs 'Mashreq Solitaire Credit Card' and 'Visa
+    Infinite' vs 'Infinite Visa'; 'Emirates NBD Platinum' does not match
+    'Emirates NBD Visa Infinite'."""
     if not card_filter:
         return True
-    a = (card_name or "").strip().lower()
-    b = card_filter.strip().lower()
-    return bool(a) and (a == b or b in a or a in b)
+    a, b = _card_tokens(card_name), _card_tokens(card_filter)
+    return bool(a) and bool(b) and (a <= b or b <= a)
 
 
-def extract_with_llm(url, snapshot, query,
-                     page_card_hints, all_input_cards, fanout_mode,
-                     log_fn, card_filter="",
-                     program_name="", tier=""):
+def _extract_once(url, snapshot, query,
+                  page_card_hints, all_input_cards, fanout_mode,
+                  log_fn, card_filter="",
+                  program_name="", tier=""):
     """
+    One extractor call over snapshot["text"]. Returns None when the call or
+    its JSON failed (so the caller can retry on smaller text), else records.
+
     Hybrid extraction: DOM text + intercepted API data + card context.
 
     v6: card_name is handled in two phases.
@@ -591,7 +654,7 @@ URL: {url}
 Page title: {snapshot.get('title', '')}
 
 Main text (from DOM):
-{snapshot.get('text', '')[:CONFIG.get('snapshot_text_cap', 50000)]}
+{snapshot.get('text', '')}
 
 Headings:
 {json.dumps(snapshot.get('headings', [])[:30], ensure_ascii=False)}
@@ -707,7 +770,6 @@ Return JSON: {{"records": [ ... ]}}
             cleaned = _clean_and_fanout(records2, url)
 
         # Log a fan-out summary so the user can audit it
-        fanned = sum(1 for r in cleaned if r.get("card_name") in (all_input_cards or set()))
         log_fn(f"  ✓ extracted {len(cleaned)} records from {url[:80]}"
                + (" [+API]" if api_data else "")
                + (f" (fan-out across {len(all_input_cards)} cards)"
@@ -716,7 +778,61 @@ Return JSON: {{"records": [ ... ]}}
 
     except Exception as e:
         log_fn(f"  ⚠ extraction failed for {url[:80]}: {e}")
-        return []
+        return None
+
+
+def _split_text(text, size, overlap=500):
+    """Cut text into <= size pieces on whitespace; consecutive pieces overlap
+    so an offer straddling a cut appears whole in one of them."""
+    if len(text) <= size:
+        return [text]
+    parts, start = [], 0
+    while start < len(text):
+        end = min(start + size, len(text))
+        if end < len(text):
+            cut = text.rfind(" ", start + size // 2, end)
+            end = cut if cut > 0 else end
+        parts.append(text[start:end])
+        if end >= len(text):
+            break
+        start = max(end - overlap, start + 1)
+    return parts
+
+
+def extract_with_llm(url, snapshot, query,
+                     page_card_hints, all_input_cards, fanout_mode,
+                     log_fn, card_filter="",
+                     program_name="", tier=""):
+    """Extract records from a snapshot of any size: the text is sent in
+    chunks, and a chunk whose call or JSON fails is halved and retried, so
+    a long page no longer silently yields nothing. Duplicates produced by
+    chunk overlap are removed later by record_hash."""
+    chunks = _split_text(snapshot.get("text", ""), CONFIG["extract_chunk_chars"])
+    if len(chunks) > CONFIG["extract_max_chunks"]:
+        log_fn(f"  ⚠ {url[:80]}: {len(chunks)} chunks, only the first "
+               f"{CONFIG['extract_max_chunks']} are extracted")
+        chunks = chunks[:CONFIG["extract_max_chunks"]]
+
+    def run(text, api_data, depth):
+        snap = {**snapshot, "text": text, "api_data": api_data}
+        got = _extract_once(url, snap, query, page_card_hints, all_input_cards,
+                            fanout_mode, log_fn, card_filter, program_name, tier)
+        if got is not None:
+            return got
+        if depth >= 2 or len(text) < 4000:
+            log_fn(f"  ⚠ {url[:80]}: chunk of {len(text)} chars lost after retries")
+            return []
+        half = len(text) // 2
+        cut = text.rfind(" ", 0, half + 500)
+        cut = cut if cut > 0 else half
+        log_fn(f"  🔁 retrying {len(text)}-char chunk as two halves")
+        return (run(text[:cut + 500], [], depth + 1)
+                + run(text[max(cut - 500, 0):], [], depth + 1))
+
+    out = []
+    for i, ch in enumerate(chunks):
+        out.extend(run(ch, snapshot.get("api_data", []) if i == 0 else [], 0))
+    return out
 
 
 # ========================= HELPERS =========================
@@ -734,10 +850,26 @@ def clean_text(s):
     return re.sub(r"\s+", " ", (s or "")).strip()
 
 
+_SECOND_LEVEL = {"com", "co", "net", "org", "gov", "edu", "ac"}
+
+
+def site_root(host_or_url):
+    """Registrable-style root: 'www.emiratesnbd.com' and
+    'lifestyle.emiratesnbd.com' both give 'emiratesnbd.com'; 'x.com.ae'
+    keeps three labels. Banks serve offers from sibling subdomains."""
+    h = (host_or_url or "").lower()
+    if "//" in h:
+        h = urlparse(h).netloc
+    h = h.split("@")[-1].split(":")[0].strip(".")
+    parts = h.split(".")
+    if len(parts) >= 3 and parts[-2] in _SECOND_LEVEL and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else h
+
+
 def same_domain(url, base):
     try:
-        n = urlparse(url).netloc.lower()
-        return n == base or n.endswith("." + base)
+        return site_root(url) == site_root(base)
     except Exception:
         return False
 
@@ -1510,7 +1642,9 @@ NEXT_PAGE_TEXT_SELECTORS = [
 NEXT_PAGE_TEXT_MATCHES = {"next", "next ›", "›", "»", "→", "next page", ">"}
 
 PAGE_PARAM_KEYS = ["page", "p", "pg", "pageNo", "pageNum",
-                   "page_number", "currentPage", "start", "offset", "from"]
+                   "page_number", "currentPage"]
+# start/offset/from are item offsets, not page numbers: stepping them by 1
+# re-fetches overlapping windows until the page cap.
 
 PAGE_PATH_RE = re.compile(r"(.*?/(?:page|p)/?)(\d+)(.*)", re.I)
 
@@ -1925,6 +2059,25 @@ async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
 
 
 # ========================= FILTER ENUMERATION =========================
+
+def _is_novel(html, seen_lines, min_new=0.10):
+    """True when at least `min_new` of this view's text lines are unseen so
+    far; the lines are then added to `seen_lines`. A filter view that only
+    re-lists offers already captured costs an LLM call and adds nothing."""
+    try:
+        text = BeautifulSoup(html, "html.parser").get_text("\n")
+    except Exception:
+        return True
+    lines = {re.sub(r"\s+", " ", l).strip().lower() for l in text.split("\n")}
+    lines = {l for l in lines if len(l) >= 20}
+    if not lines:
+        return False
+    new = lines - seen_lines
+    if len(new) / len(lines) < min_new:
+        return False
+    seen_lines |= new
+    return True
+
 #
 # Filters (category chips, tabs, dropdowns) often reveal *disjoint* sets of
 # offers on SPAs whose URL doesn't change. The enumerator finds chip-like
@@ -1964,6 +2117,8 @@ _DISCOVER_FILTERS_JS = r"""
   const candidates = document.querySelectorAll('div, ul, ol, nav, section');
   for (const parent of candidates) {
     if (seenParents.has(parent)) continue;
+    // Site menus and footer link lists are navigation, not result filters.
+    if (parent.closest('header, footer, [role=banner], [role=contentinfo], [role=menubar], [role=menu]')) continue;
     const kids = Array.from(parent.children).filter(c =>
       ['BUTTON','A','LI','DIV','SPAN'].includes(c.tagName));
     if (kids.length < 2 || kids.length > 12) continue;
@@ -1987,6 +2142,15 @@ _DISCOVER_FILTERS_JS = r"""
     if (!ok) continue;
     const numCount = labels.filter(l => /^\d+$/.test(l)).length;
     if (numCount >= labels.length - 1) continue;   // it's a pager, not filters
+    // Every item a real link to another page = a menu; link discovery
+    // already follows those, so clicking them here only burns time.
+    const anchors = kids.map(k => k.tagName === 'A' ? k : k.querySelector('a[href]')).filter(Boolean);
+    const navLike = anchors.length === kids.length && anchors.every(a => {
+      const h = a.getAttribute('href') || '';
+      if (!h || h.startsWith('#') || h.toLowerCase().startsWith('javascript')) return false;
+      try { return new URL(a.href).pathname !== location.pathname; } catch (e) { return false; }
+    });
+    if (navLike) continue;
     const grandparent = parent.parentElement || parent;
     if (!looksLikeResultArea(grandparent) && !looksLikeResultArea(parent)) continue;
 
@@ -2029,13 +2193,75 @@ async def _click_filter_chip(page, group_path, label_idx):
         return False
 
 
-async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
+async def _chip_view(page, gi, li, label, group, start_url, seen_fps, seen_lines, log_fn):
+    """Open start_url fresh in `page`, click one chip and collect the views it
+    reveals. Returns (views, status): status is "novel", "redundant" (a view
+    with nothing new) or "skip" (re-navigation, click or settle failed, or the
+    click changed nothing)."""
+    silent_log = lambda _m: None   # noqa: E731
+    try:
+        await page.goto(start_url, wait_until="domcontentloaded",
+                        timeout=CONFIG["page_timeout"])
+        await expand_initial(page, log_fn=silent_log)
+        base_html = await page.content()
+        base_fp = structural_fingerprint(base_html)
+    except Exception as e:
+        log_fn(f"  ⚠ filter re-nav failed: {e}")
+        return [], "skip"
+
+    if not await _click_filter_chip(page, group["path"], li):
+        return [], "skip"
+    html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
+    if not changed or fp in seen_fps:
+        return [], "skip"
+
+    # SPA edge case: filter chip click doesn't change URL but may reveal a
+    # "+" loader under the new filtered state. Click it until the grid stops
+    # growing, so per-filter offers aren't truncated.
+    n_extra = await click_load_more_until_settled(page, log_fn=silent_log)
+    if n_extra:
+        try:
+            html = await page.content()
+            fp = structural_fingerprint(html)
+        except Exception:
+            pass
+        if fp in seen_fps:
+            return [], "skip"
+
+    seen_fps.add(fp)
+    if not _is_novel(html, seen_lines):
+        return [], "redundant"
+    out = [(page.url, html)]
+    log_fn(f"  🎛 filter [{gi}.{li}] '{label[:30]}' → new view"
+           + (f" (+{n_extra} load-more)" if n_extra else ""))
+
+    def keep(pairs):
+        for su, sh in pairs:
+            sfp = structural_fingerprint(sh)
+            if sfp not in seen_fps:
+                seen_fps.add(sfp)
+                if _is_novel(sh, seen_lines):
+                    out.append((su, sh))
+
+    # Paginate under this filtered state.
+    sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
+    keep(sub_url[1:])
+    if len(sub_url) == 1:
+        sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
+        keep(sub_click[1:])
+        for su, sh in await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log):
+            if _is_novel(sh, seen_lines):
+                out.append((su, sh))
+    return out, "novel"
+
+
+async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn,
+                                  deadline=None, seen_lines=None):
     """
-    Discover filter chip groups on the current page, then for each chip:
-      1. Re-navigate to start_url (clean state).
-      2. Click the chip, settle on a new fingerprint.
-      3. Run URL-paging + click-paging + numbered-fp sweep under that state.
-    Returns list of (url, html) pairs for every NEW fingerprint encountered.
+    Discover filter chip groups on the current page, then run every chip in
+    its own fresh tab (up to `filter_parallel_tabs` at once; see _chip_view).
+    Intercepted API responses from chip views are not collected (the tabs
+    have no listener). Returns (url, html) pairs for every NEW view.
     """
     groups = await _discover_filter_groups(page)
     if not groups:
@@ -2043,68 +2269,57 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
     total_chips = sum(len(g.get("labels", [])) for g in groups)
     log_fn(f"  🔎 filter groups: {len(groups)} ({total_chips} chips)")
 
-    out = []
+    if seen_lines is None:
+        seen_lines = set()
     cap = CONFIG["max_filter_chips"]
-    tried = 0
-    silent_log = lambda _m: None   # noqa: E731
+    sem = asyncio.Semaphore(CONFIG["filter_parallel_tabs"])
+    redundant = defaultdict(int)
+    state = {"tried": 0, "cap": False, "late": False}
+    out = []
 
-    for gi, g in enumerate(groups):
-        for li, label in enumerate(g.get("labels", [])):
-            if tried >= cap:
-                log_fn(f"  ⏹ filter sweep cap reached ({cap})")
-                return out
-            tried += 1
-            try:
-                await page.goto(start_url, wait_until="domcontentloaded",
-                                timeout=CONFIG["page_timeout"])
-                await expand_initial(page, log_fn=silent_log)
-                base_html = await page.content()
-                base_fp = structural_fingerprint(base_html)
-            except Exception as e:
-                log_fn(f"  ⚠ filter re-nav failed: {e}")
-                continue
-
-            if not await _click_filter_chip(page, g["path"], li):
-                continue
-            html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
-            if not changed or fp in seen_fps:
-                continue
-
-            # SPA edge case: filter chip click doesn't change URL but
-            # may reveal a "+" loader under the new filtered state. Click
-            # it until the grid stops growing, so per-filter offers aren't
-            # truncated.
-            n_extra = await click_load_more_until_settled(page, log_fn=silent_log)
-            if n_extra:
+    async def run(gi, li, label, group):
+        async with sem:
+            if redundant[gi] >= 3:
+                return
+            if state["tried"] >= cap:
+                state["cap"] = True
+                return
+            if deadline and time.monotonic() > deadline:
+                state["late"] = True
+                return
+            state["tried"] += 1
+            async with _get_chip_tab_sem():
+                tab = None
                 try:
-                    html = await page.content()
-                    fp = structural_fingerprint(html)
-                except Exception:
-                    pass
-                if fp in seen_fps:
-                    continue
+                    tab = await _new_tab(page.context)
+                    views, status = await _chip_view(tab, gi, li, label, group, start_url,
+                                                     seen_fps, seen_lines, log_fn)
+                except Exception as e:
+                    log_fn(f"  ⚠ filter chip [{gi}.{li}] failed: {e}")
+                    return
+                finally:
+                    if tab is not None:
+                        try:
+                            await tab.close()
+                        except Exception:
+                            pass
+        if status == "novel":
+            redundant[gi] = 0
+            out.extend(views)
+        elif status == "redundant":
+            redundant[gi] += 1
 
-            seen_fps.add(fp)
-            out.append((page.url, html))
-            log_fn(f"  🎛 filter [{gi}.{li}] '{label[:30]}' → new view"
-                   + (f" (+{n_extra} load-more)" if n_extra else ""))
-
-            # Paginate under this filtered state.
-            sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
-            for su, sh in sub_url[1:]:
-                sfp = structural_fingerprint(sh)
-                if sfp not in seen_fps:
-                    seen_fps.add(sfp)
-                    out.append((su, sh))
-            if len(sub_url) == 1:
-                sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
-                for su, sh in sub_click[1:]:
-                    sfp = structural_fingerprint(sh)
-                    if sfp not in seen_fps:
-                        seen_fps.add(sfp)
-                        out.append((su, sh))
-                sub_sweep = await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log)
-                out.extend(sub_sweep)
+    await asyncio.gather(*(run(gi, li, label, g)
+                           for gi, g in enumerate(groups)
+                           for li, label in enumerate(g.get("labels", []))),
+                         return_exceptions=True)
+    if state["cap"]:
+        log_fn(f"  ⏹ filter sweep cap reached ({cap})")
+    if state["late"]:
+        log_fn("  ⏹ filter sweep stopped: page time budget used")
+    for gi, n in redundant.items():
+        if n >= 3:
+            log_fn(f"  ⏭ filter group {gi}: 3 views in a row added nothing new, rest skipped")
     return out
 
 
@@ -2123,7 +2338,8 @@ async def _toggle_checkbox(page, group_path, cb_idx):
         return False
 
 
-async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_fn):
+async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_fn,
+                                      deadline=None, seen_lines=None):
     """
     For sites whose filters are <input type="checkbox"> sidebars (Mashreq
     Category sidebar — Dining / Hotel / Shopping / etc):
@@ -2147,9 +2363,16 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
 
     for gi, g in enumerate(groups):
         heading = g.get("heading") or f"group{gi}"
+        redundant = 0
         labels = g.get("labels", [])
         initial_checked = g.get("checked_initial", [])
         for li, label in enumerate(labels):
+            if redundant >= 3:
+                log_fn(f"  ⏭ checkbox group {heading}: 3 views in a row added nothing new, skipping the rest")
+                break
+            if deadline and time.monotonic() > deadline:
+                log_fn("  ⏹ checkbox sweep stopped: page time budget used")
+                return out
             if tried >= cap:
                 log_fn(f"  ⏹ checkbox sweep cap reached ({cap})")
                 return out
@@ -2215,6 +2438,10 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
                     continue
 
             seen_fps.add(fp)
+            if not _is_novel(html, seen_lines):
+                redundant += 1
+                continue
+            redundant = 0
             out.append((page.url, html))
             log_fn(f"  ☑ checkbox [{heading}/{li}] '{label[:30]}' → new view"
                    + (f" (+{n_extra} load-more)" if n_extra else ""))
@@ -2225,14 +2452,16 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
                 sfp = structural_fingerprint(sh)
                 if sfp not in seen_fps:
                     seen_fps.add(sfp)
-                    out.append((su, sh))
+                    if _is_novel(sh, seen_lines):
+                        out.append((su, sh))
             if len(sub_url) == 1:
                 sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
                 for su, sh in sub_click[1:]:
                     sfp = structural_fingerprint(sh)
                     if sfp not in seen_fps:
                         seen_fps.add(sfp)
-                        out.append((su, sh))
+                        if _is_novel(sh, seen_lines):
+                            out.append((su, sh))
     return out
 
 
@@ -2257,6 +2486,7 @@ async def paginate_and_collect_html(page, start_url, log_fn=log,
     filter sidebar to enumerate, and discovery alone costs a JS evaluate +
     O(N) DOM walks per page.
     """
+    deadline = time.monotonic() + CONFIG["page_expand_budget_s"]
     load_more_clicked = False
     try:
         load_more_clicked = await expand_initial(page, log_fn)
@@ -2315,12 +2545,16 @@ async def paginate_and_collect_html(page, start_url, log_fn=log,
     elif len(all_pages) == 1 and load_more_clicked:
         log_fn("  ⏭ skipping last-ditch ?page=2 (infinite-scroll site)")
 
+    seen_lines = set()
+    for _u, _h in all_pages:
+        _is_novel(_h, seen_lines)
+
     if skip_filter_enum:
         log_fn(f"  ⏭ filter/checkbox enum skipped (LEAF page)")
     if CONFIG.get("enable_filter_enum", True) and not skip_filter_enum:
         try:
             filter_pages = await _enumerate_filter_views(
-                page, start_url, start_fp, seen_fps, log_fn,
+                page, start_url, start_fp, seen_fps, log_fn, deadline, seen_lines,
             )
             all_pages.extend(filter_pages)
         except Exception as e:
@@ -2328,7 +2562,7 @@ async def paginate_and_collect_html(page, start_url, log_fn=log,
 
         try:
             cb_pages = await _enumerate_checkbox_filters(
-                page, start_url, start_fp, seen_fps, log_fn,
+                page, start_url, start_fp, seen_fps, log_fn, deadline, seen_lines,
             )
             all_pages.extend(cb_pages)
         except Exception as e:
@@ -2419,13 +2653,18 @@ class URLCollector:
         # seeds: list of (url, card_name) tuples
         self.seeds = seeds
         self.query = query
-        self.domain = urlparse(seeds[0][0]).netloc.lower()
+        self.domain = site_root(seeds[0][0])
         self.visited = set()
         self.vlock = asyncio.Lock()
         self.queue = asyncio.Queue()
         self.discovered = {}     # norm_url -> {"url":..., "text":..., "found_on":...}
         self.url_to_cards = defaultdict(set)  # norm_url -> {card_name, ...}
         self.dlock = asyncio.Lock()
+        # Stage 1 fills `extract_urls` (shared set); pages in it are Stage 2
+        # inputs, so their snapshots are kept here and Stage 2 skips the
+        # second browser visit.
+        self.extract_urls = set()
+        self.snapshots = {}      # norm_url -> ([(page_url, snapshot)], api_bucket)
 
     async def try_visit(self, url):
         n = norm_url(url)
@@ -2476,6 +2715,12 @@ class URLCollector:
                 except PWTimeout:
                     pass
                 pages_html = await paginate_and_collect_html(page, url, log)
+                if norm_url(url) in self.extract_urls and pages_html:
+                    self.snapshots[norm_url(url)] = (
+                        [(_u, build_page_snapshot(BeautifulSoup(_h, "html.parser"), _u))
+                         for _u, _h in pages_html],
+                        list(api_bucket),
+                    )
                 for _url, html in pages_html:
                     soup = BeautifulSoup(html, "html.parser")
                     for item in extract_links_with_context(soup, _url):
@@ -2516,7 +2761,8 @@ class URLCollector:
                 user_agent=CONFIG["user_agent"],
                 viewport={"width": 1366, "height": 900},
             )
-            tabs = [await ctx.new_page() for _ in range(CONFIG["parallel_tabs"])]
+            _guard_context(ctx)
+            tabs = [await _new_tab(ctx) for _ in range(CONFIG["parallel_tabs"])]
             workers = [asyncio.create_task(self.worker(i, tabs[i]))
                        for i in range(CONFIG["parallel_tabs"])]
             await asyncio.gather(*workers)
@@ -2525,17 +2771,19 @@ class URLCollector:
         return list(self.discovered.values())
 
 
-async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
+async def stage1_crawl_and_classify(seeds, query, max_iterations=3, card_filter=""):
     """
     seeds: [(url, card_name), ...]
     Returns (extract_urls_sorted, branch_urls_sorted, url_to_cards_dict,
-             leaf_only_urls_set) — leaf_only is the subset of extract_urls
+             leaf_only_urls_set, snapshots) — leaf_only is the subset of extract_urls
              that were classified strictly LEAF (not BOTH). Used by the
              Hydrator to skip filter/checkbox enumeration on detail pages.
+             snapshots holds the page snapshots of extract URLs Stage 1
+             already visited, so the Hydrator does not load them again.
     """
     collector = URLCollector(seeds, query)
     classifications = {}
-    extract_urls = set()
+    extract_urls = collector.extract_urls
     branch_urls = set()
 
     # Initial seed → queue (each seed is its own card)
@@ -2556,7 +2804,7 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
             break
 
         log(f"Classifying {len(unseen)} new URLs with router...")
-        new_class = await llm_classify_urls(query, unseen, log)
+        new_class = await llm_classify_urls(query, unseen, log, card_filter)
         classifications.update(new_class)
 
         next_seeds = []
@@ -2579,7 +2827,8 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
 
     url_to_cards = {k: sorted(v) for k, v in collector.url_to_cards.items()}
     leaf_only = {norm_url(u) for u, c in classifications.items() if c == "LEAF"}
-    return sorted(extract_urls), sorted(branch_urls), url_to_cards, leaf_only
+    kept = {n: v for n, v in collector.snapshots.items() if n in extract_urls}
+    return sorted(extract_urls), sorted(branch_urls), url_to_cards, leaf_only, kept
 
 
 # ========================= STAGE 2: HYDRATE =========================
@@ -2588,7 +2837,7 @@ class Hydrator:
     def __init__(self, urls, query, url_to_cards,
                  all_input_cards, fanout_mode, card_filter="",
                  program_name="", tier="",
-                 hydration_opts=None, leaf_only_urls=None):
+                 hydration_opts=None, leaf_only_urls=None, preloaded=None):
         self.urls = urls
         self.query = query
         self.url_to_cards = url_to_cards      # norm_url -> [card_name,...]
@@ -2600,6 +2849,8 @@ class Hydrator:
         # Set of norm_url() values classified strictly as LEAF (not BOTH).
         # Used to skip filter/checkbox enumeration on detail pages.
         self.leaf_only_urls = leaf_only_urls or set()
+        # norm_url -> ([(page_url, snapshot)], api_bucket) from Stage 1
+        self.preloaded = preloaded or {}
         # When provided, each record is mapped to the Benefits Go-struct
         # shape *before* being written to output.json — so the on-disk
         # file matches the API response format exactly. Dedup still runs
@@ -2649,21 +2900,29 @@ class Hydrator:
             api_bucket = []
             listener = attach_api_listeners(page, api_bucket, log)
             try:
-                await page.goto(url, wait_until="domcontentloaded",
-                                timeout=CONFIG["page_timeout"])
-                try:
-                    await page.wait_for_load_state("networkidle",
-                                                   timeout=CONFIG["idle_timeout"])
-                except PWTimeout:
-                    pass
+                cached = self.preloaded.pop(norm_url(url), None)
+                if cached:
+                    snaps, api_bucket = cached
+                    log(f"  ♻ reusing {len(snaps)} snapshot(s) from Stage 1, no second visit")
+                else:
+                    await page.goto(url, wait_until="domcontentloaded",
+                                    timeout=CONFIG["page_timeout"])
+                    try:
+                        await page.wait_for_load_state("networkidle",
+                                                       timeout=CONFIG["idle_timeout"])
+                    except PWTimeout:
+                        pass
                 # LEAF pages (a page about ONE specific deal) never have a
                 # filter sidebar to enumerate — skip that whole step so we
                 # don't waste minutes re-clicking checkboxes on /offer-
                 # details pages. BRANCH/BOTH still get full filter enum.
-                skip_enum = norm_url(url) in (self.leaf_only_urls or set())
-                pages_html = await paginate_and_collect_html(
-                    page, url, log, skip_filter_enum=skip_enum,
-                )
+                if not cached:
+                    skip_enum = norm_url(url) in (self.leaf_only_urls or set())
+                    pages_html = await paginate_and_collect_html(
+                        page, url, log, skip_filter_enum=skip_enum,
+                    )
+                    snaps = [(u, build_page_snapshot(BeautifulSoup(h, "html.parser"), u))
+                             for (u, h) in pages_html]
                 if api_bucket:
                     log(f"  ⚡ {len(api_bucket)} API response(s) captured")
 
@@ -2673,9 +2932,7 @@ class Hydrator:
                 # Was serial → on a 33-snapshot offers page this single
                 # change cuts ~5min/URL to ~30-60s/URL.
                 sem = _get_extract_sem()
-                async def _extract_one(page_url, html):
-                    soup = BeautifulSoup(html, "html.parser")
-                    snap = build_page_snapshot(soup, page_url)
+                async def _extract_one(page_url, snap):
                     snap["api_data"] = api_bucket
                     async with sem:
                         return await asyncio.to_thread(
@@ -2685,7 +2942,7 @@ class Hydrator:
                             self.program_name, self.tier,
                         )
                 snap_results = await asyncio.gather(
-                    *(_extract_one(u, h) for (u, h) in pages_html),
+                    *(_extract_one(u, sn) for (u, sn) in snaps),
                     return_exceptions=True,
                 )
                 all_records = []
@@ -2697,7 +2954,7 @@ class Hydrator:
 
                 if all_records:
                     written = await self.append_records(all_records)
-                    log(f"  → +{written} new records from {len(pages_html)} page(s) "
+                    log(f"  → +{written} new records from {len(snaps)} page(s) "
                         f"(total {self.count})")
             except Exception as e:
                 log(f"[H{wid}] ✗ {e}")
@@ -2722,7 +2979,8 @@ class Hydrator:
                 user_agent=CONFIG["user_agent"],
                 viewport={"width": 1366, "height": 900},
             )
-            tabs = [await ctx.new_page() for _ in range(CONFIG["parallel_tabs"])]
+            _guard_context(ctx)
+            tabs = [await _new_tab(ctx) for _ in range(CONFIG["parallel_tabs"])]
             workers = [asyncio.create_task(self.worker(i, tabs[i]))
                        for i in range(CONFIG["parallel_tabs"])]
             await asyncio.gather(*workers)
@@ -2785,12 +3043,6 @@ async def run_scrape(*, seeds, query, output_dir=None,
                  "in_tokens": 0, "out_tokens": 0}
     _llm_stats_var.set(job_stats)
 
-    if max_pagination is not None:
-        # CONFIG is module-global so we don't mutate it here; pass via param
-        # path instead. For now this is a soft override — if you need
-        # per-job pagination caps the CLI flag is the only consumer.
-        pass
-
     log_fp = open(output_dir / CONFIG["log_file"], "w", encoding="utf-8")
     _log_fp_var.set(log_fp)
     t0 = time.time()
@@ -2800,6 +3052,10 @@ async def run_scrape(*, seeds, query, output_dir=None,
             raise RuntimeError("XAI_API_KEY environment variable not set")
 
         all_input_cards = {c for (_, c) in seeds if c}
+        if not card_filter and len(all_input_cards) == 1:
+            # One card in the request: deals the page ties to another card
+            # must not be stamped with this card's id.
+            card_filter = next(iter(all_input_cards))
         log(f"Output dir:   {output_dir}")
         log(f"Seeds:        {seeds}")
         log(f"Input cards:  {sorted(all_input_cards)}")
@@ -2811,13 +3067,14 @@ async def run_scrape(*, seeds, query, output_dir=None,
                 + (" (inclusive lower tiers)" if tier else ""))
 
         # ---- STAGE 1 ----
+        preloaded = {}
         leaf_only_set = set()  # strictly-LEAF urls (vs BOTH); used to skip
                                # filter enum on detail pages in Stage 2.
         if not skip_crawl:
             log(f"\n{'=' * 60}\nSTAGE 1: CRAWL + CLASSIFY\n{'=' * 60}")
             log(f"Query:  {query}")
-            leaf_urls, branch_urls, url_to_cards, leaf_only_set = await stage1_crawl_and_classify(
-                seeds, query, max_iterations=max_iterations,
+            leaf_urls, branch_urls, url_to_cards, leaf_only_set, preloaded = await stage1_crawl_and_classify(
+                seeds, query, max_iterations=max_iterations, card_filter=card_filter,
             )
             (output_dir / CONFIG["leaf_file"]).write_text(
                 json.dumps(leaf_urls, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2855,7 +3112,8 @@ async def run_scrape(*, seeds, query, output_dir=None,
                            card_filter=card_filter,
                            program_name=program_name, tier=tier,
                            hydration_opts=hydration_opts,
-                           leaf_only_urls=leaf_only_set)
+                           leaf_only_urls=leaf_only_set,
+                           preloaded=preloaded)
             await hyd.run()
             log(f"✓ Stage 2 done. {hyd.count} records → {out_path('output_file')}")
 
@@ -2863,27 +3121,30 @@ async def run_scrape(*, seeds, query, output_dir=None,
         out_file = output_dir / CONFIG["output_file"]
         records = json.loads(out_file.read_text()) if out_file.exists() else []
 
-        # ---- STAGE 3: Serper enrichment (geo + image backfill) ----
-        # Only runs when hydration_opts was provided (i.e. records are in
-        # the Benefits-shaped format with merchant / merchant_image_url /
-        # benefit_latitude / benefit_longitude fields) AND the caller
-        # didn't disable it AND we have an API key.
-        if enrich_serper and hydration_opts and records:
-            import serper as _serper
-            api_key = (serper_api_key or _serper.get_api_key())
-            if api_key:
-                log(f"\n{'=' * 60}\nSTAGE 3: SERPER ENRICHMENT\n{'=' * 60}")
-                records = await _serper.enrich_records(
-                    records, api_key=api_key, log_fn=log,
-                )
-                # Persist enriched records back to disk so the on-disk
-                # file matches what the API returns.
-                out_file.write_text(
-                    json.dumps(records, indent=2, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-            else:
-                log("  ⏭ Serper enrichment skipped (SERPER_API_KEY not set)")
+        # ---- STAGE 3: image check + Serper geo, run in parallel ----
+        # They touch different fields (merchant_image_url/image_ok vs
+        # benefit_latitude/longitude) of the same record dicts, in place.
+        # Only runs when hydration_opts was provided (records are in the
+        # Benefits-shaped format). Serper also needs the caller not to
+        # have disabled it and an API key.
+        if hydration_opts and records:
+            import imagecheck as _imagecheck
+            stage3 = [_imagecheck.validate_records(records, log_fn=log)]
+            if enrich_serper:
+                import serper as _serper
+                api_key = (serper_api_key or _serper.get_api_key())
+                if api_key:
+                    log(f"\n{'=' * 60}\nSTAGE 3: IMAGE CHECK + SERPER GEO\n{'=' * 60}")
+                    stage3.append(_serper.enrich_records(
+                        records, api_key=api_key, log_fn=log))
+                else:
+                    log("  ⏭ Serper enrichment skipped (SERPER_API_KEY not set)")
+            await asyncio.gather(*stage3)
+            # Persist back so the on-disk file matches what the API returns.
+            out_file.write_text(
+                json.dumps(records, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
 
         elapsed = time.time() - t0
         cost_hi = (job_stats["in_tokens"] * 3.0 + job_stats["out_tokens"] * 15.0) / 1_000_000

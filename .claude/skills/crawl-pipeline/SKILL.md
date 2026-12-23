@@ -1,6 +1,6 @@
 ---
 name: crawl-pipeline
-description: Use when working on how a scrape runs end to end: run_scrape, Stage 1 crawl and router classification, Stage 2 hydration and output.json, Stage 3 hand-off to Serper, per-job ContextVars, stats and cost estimate, the CLI, or the files a job writes.
+description: Use when working on how a scrape runs end to end: run_scrape, Stage 1 crawl and router classification, Stage 2 hydration and output.json, Stage 3 (image check + Serper geo in parallel), per-job ContextVars, stats and cost estimate, the CLI, or the files a job writes.
 ---
 
 # Crawl pipeline (`scrap.py`)
@@ -21,12 +21,16 @@ jobs in one process get separate files, logs and stats. Shared across jobs: the 
   makes every URL in it `BOTH`; URLs the model did not return also default to `BOTH`.
 - `LEAF`/`BOTH` join the extract set. `BRANCH`/`BOTH` that are unvisited are re-queued, capped at 50 per iteration. The seed URL is
   always in the extract set. The loop ends when nothing new is discovered or no branches remain.
+- While crawling, a visited page that is already in the extract set (the seed, and BOTH pages) has its page snapshots and API bucket kept in
+  `URLCollector.snapshots`; `stage1_crawl_and_classify` returns them as its 5th value and `run_scrape` hands them to the `Hydrator`.
+  Not persisted, so `--skip-crawl` reruns do not have them.
 - Writes `urls_leaf.json`, `urls_branch.json`, `urls_cards_map.json` and `urls_leaf_only.json` (strictly-LEAF URLs) into the job dir;
   `--skip-crawl` reruns read them back.
 
 ## Stage 2: hydrate (`Hydrator`)
 
-- Reopens every extract URL in a fresh browser (12 tabs) and runs `paginate_and_collect_html` again; strictly-LEAF URLs skip filter
+- Reopens every extract URL in a fresh browser (12 tabs) and runs `paginate_and_collect_html`, except URLs whose snapshots Stage 1 already
+  kept (`Hydrator.preloaded`, popped on use; log line `reusing N snapshot(s) from Stage 1`); strictly-LEAF URLs skip filter
   enumeration. Then one `extract_with_llm` call per page snapshot (see `extraction-card-attribution`), concurrent behind `_extract_sem`.
   JSON API responses intercepted while the page loads (URL contains a deal/offer/promo-style keyword, max 20) are shared by every
   snapshot of that URL.
@@ -34,11 +38,11 @@ jobs in one process get separate files, logs and stats. Shared across jobs: the 
   `hydration_opts` is set, and streams into `output.json` as a hand-written array: `[` in `Hydrator.__init__`, `]` after `run()`.
   The constructor truncates the file, so a `--skip-crawl` rerun overwrites the previous output.
 
-## Stage 3: Serper
+## Stage 3: image check + Serper geo (parallel)
 
-Called from `run_scrape` only when `enrich_serper` and `hydration_opts` are set and a key exists (request `serper_api_key`, else
-`SERPER_API_KEY`). It rewrites `output.json` with the enriched records. Detail in `serper-enrichment`. The CLI passes no
-`hydration_opts`, so the CLI emits raw records and never runs Serper (`--no-enrich` has no effect).
+When `hydration_opts` is set, `run_scrape` gathers `imagecheck.validate_records` (always; see `image-check`) and, when `enrich_serper` is set and a key exists (request `serper_api_key`, else
+`SERPER_API_KEY`), `serper.enrich_records` (geo only; `serper-enrichment`), then rewrites `output.json` once. The CLI passes no
+`hydration_opts`, so the CLI emits raw records and never runs Stage 3 (`--no-enrich` has no effect).
 
 ## Result
 

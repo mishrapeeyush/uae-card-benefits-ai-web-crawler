@@ -9,11 +9,9 @@ Fast tests for the API + hydration without doing a real 5-hour scrape.
       output_dir / stats (verifies the contextvars isolation).
 """
 import asyncio
-import json
 import os
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 # Need a fake key so xai() init doesn't blow up at import time.

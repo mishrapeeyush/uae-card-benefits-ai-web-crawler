@@ -6,7 +6,7 @@ description: Use when changing the Dockerfile, docker-compose.yml, requirements.
 # Docker and deployment
 
 - `Dockerfile`: `python:3.12-slim-bookworm`, installs `ca-certificates` and `curl`, `pip install -r requirements.txt`,
-  `playwright install --with-deps chromium`, then `COPY scrap.py api.py serper.py ./` (an explicit list: **a new runtime module must be added
+  `playwright install --with-deps chromium`, then `COPY scrap.py api.py serper.py imagecheck.py ./` (an explicit list: **a new runtime module must be added
   there**). Runs as root. Port 8000. Healthcheck calls `/healthz` every 30 s. Command: `uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
   --timeout-keep-alive 43200 --log-level info`. `--workers 1` is required because job tracking is process-local.
 - `docker-compose.yml`: builds image `card-benefits-scraper:latest`, container `card-benefits-scraper`, `env_file: .env`, port `8000:8000`,

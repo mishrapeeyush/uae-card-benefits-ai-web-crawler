@@ -26,20 +26,17 @@ route has auth.
 - Fix: allow only http/https; resolve the host and reject private, loopback, link-local and metadata ranges (recheck after redirects); require an
   API key or keep the service on an internal network.
 
-**2. Other-card records are stamped with this request's `card_id`. Reproduced (stubbed `llm_call`).** `scrap.py:641-651` (`_clean_and_fanout`) drops
+**2. FIXED (2026-12-23, this branch) for single-card requests. Other-card records were stamped with this request's `card_id`. Reproduced (stubbed `llm_call`).** `run_scrape` now defaults `card_filter` to the one card; probe: seed `Platinum` with the model returning Gold, Platinum, no-card and Gold-exclusive deals gave only Platinum and the no-card deal. Multi-card seeds are unchanged. Original finding: `scrap.py:641-651` (`_clean_and_fanout`) drops
 explicit other-card records only when `card_filter` is set; `_hydrate_one` (`scrap.py:2951`) ignores `card_name` and stamps the request `card_id`;
 the API exposes `card_name` and `card_filter` as separate optional fields (`api.py:65-66`). Probe: seed card `Platinum`, no `card_filter`, model returns
 `Gold`, `Platinum` and empty-card records: all three came out hydrated with `card_id=card-1`. With `card_filter="Platinum"` the Gold record was dropped.
 Fix: in the API default `card_filter = card_name` when empty, or drop records whose non-empty `card_name` does not match the request card.
 
-**3. Silent loss of offers on large pages. Reproduced.**
-- Input: `build_page_snapshot` truncates page text to `snapshot_text_cap` 50,000 chars (`scrap.py:159`, `:2403`; the prompt cuts again at `:594`).
-  Probe: a `<main>` with about 190,000 chars of 5,000 offers gave a 50,000-char snapshot that contained the first offer and not the last.
-- Output: `extractor_max_tokens` is 32,000 (`:171`). Probe: a truncated JSON reply raises `JSONDecodeError` in `parse_json`; `extract_with_llm` catches every
-  exception (`:717-719`) and returns `[]`, so that snapshot yields no records. By code: there is no retry on this path.
-- A Load-More page expanded to many cards is one snapshot (`paginate_and_collect_html` returns the DOM after expansion). Not verified: how often real
-  pages reach either cap (grep a real run log for `extraction failed`).
-- Fix: chunk snapshots by container or card boundary; retry a parse failure with a split chunk; add a `partial` flag to `stats`.
+**3. FIXED (2026-12-23, this branch) Silent loss of offers on large pages. Reproduced.** Was: text cut to 50,000 chars and a truncated JSON reply returned `[]`
+with no retry. Now `extract_with_llm` chunks the text and halves a failing chunk (see `extraction-card-attribution`). Probe with a stubbed LLM: a 449,000-char
+page with 5,000 offers gave 5,000/5,000 unique records in 10 calls; with the stub failing any call over 400 offers, still 5,000/5,000 in 28 calls. Remaining:
+pages over `extract_max_chunks` x 50,000 chars still lose the tail (logged); the Load-More page expanded into one snapshot is unchanged; not verified against
+a real model or a real large page.
 
 **4. No budget, deadline or concurrency limit. By code.**
 - Caps from `CONFIG`: `max_pagination_pages` 1000 (`:143`), `max_numbered_sweep` 1000 (`:151`), `max_filter_chips` 60 (`:150`, a separate count in each of the
@@ -57,24 +54,27 @@ runs its `CancelledError` handler (`:274-281`), whose `_write_state` does `mkdir
 DELETE, present 0.5 s later with status `failed`; three such dirs were left in the temp dir by my own probes. Fix: skip the write when the job was
 deleted, or write only if the dir still exists.
 
-**6. `headless` and `max_pagination` are no-ops. Reproduced.** `run_scrape` (`scrap.py:2757-2792`) accepts both and never uses them (a grep shows the only
-uses of `headless` and `max_pagination_pages` read `CONFIG`); `api.py:327-328` is an `if ...: pass`. A stubbed run received `headless=True`. Do not fix by
+**6. `headless` and `max_pagination` are no-ops. Reproduced.** `run_scrape` (`scrap.py:2757`) accepts both and never uses them (a grep shows the only
+uses of `headless` and `max_pagination_pages` read `CONFIG`); the former `pass` stubs for `max_pagination` in `api.py` and `scrap.py` were removed 2026-12-23. A stubbed run received `headless=True`. Do not fix by
 mutating global `CONFIG` per job.
 
 **7. Dedup collapses distinct offers. Reproduced.** `record_hash` (`:745`) is card|merchant|title|value. Same merchant, title and value with different
 location and terms (Dubai Mon-Thu vs Abu Dhabi Fri-Sun) produced an identical hash, so the second is dropped. Fix: include location and a
 terms/description digest.
 
-**8. A `www.` seed rejects its own site. Reproduced.** `URLCollector.domain` is the seed's full netloc (`:2422`); `same_domain` (`:737`) needs equality or a
-`.suffix`. With base `www.emiratesnbd.com`, `emiratesnbd.com` and `deals.emiratesnbd.com` returned False. Fix: compare registrable domains.
+**8. FIXED (2026-12-23, this branch) A `www.` seed rejected its own site and sibling subdomains. Reproduced.** `same_domain` now compares `site_root()` (registrable-style root,
+three labels for `x.com.ae` style), so `www.emiratesnbd.com` accepts `lifestyle.emiratesnbd.com`; `evil.com/emiratesnbd.com` and `notemiratesnbd.com` are still rejected (probe).
 
-**9. Offset-style paging advances by 1. Reproduced (real browser).** `PAGE_PARAM_KEYS` includes `start`, `offset`, `from` (`:1512`); `_next_url_by_param` adds 1
-(`?offset=0` gives `?offset=1`, `?start=20` gives `?start=21`). Against a local server returning overlapping 5-item windows, `_paginate_by_url` fetched
-`offset=0,1,2,3,4,5` and kept going until the cap (lowered to 6 for the probe). With the default cap the same loop would run up to 1000 pages (by code).
-Fix: infer the page size from the item count or drop those keys.
+**9. FIXED (2026-12-23, this branch) Offset-style paging advanced by 1. Reproduced (real browser).** `start`, `offset` and `from` were removed from `PAGE_PARAM_KEYS`; they are item offsets, not page numbers.
 
-**10. The full pagination/filter engine runs twice per page. By code.** Stage 1 calls `paginate_and_collect_html` without `skip_filter_enum` (`:2478`);
-Stage 2 repeats it (`:2664`). Stage 1 only needs links. Fix: a light mode for Stage 1, or reuse its snapshots.
+**22. FIXED (2026-12-23, this branch) Popup windows piled up and filter sweeps were sequential and slow. Reproduced (real browser, lifestyle.emiratesnbd.com/en/deals).** The "+" clicks opened ~18 card-page windows per expansion; 146-173 were open after a sweep and re-navigations timed out at 25 s. Fixed by `_guard_context`/`_new_tab`; chips now run in parallel tabs. Probes: synthetic site 25.4 s sequential vs 14.5 s with 3 tabs, identical 27 offers, no leaked tabs, survives clicks that raise and a tiny budget; ENBD deals page 274 s -> 102 s with the same 427 unique text lines. Not verified: every ENBD chip (only 3 of 17 views were new content, the rest were judged redundant or stopped by the 3-in-a-row rule, which could end a group early).
+
+**10. FIXED (2026-12-23, this branch) Stage 2 reloaded and re-expanded pages Stage 1 had just expanded. Reproduced.** Cause: Stage 1 needs links, Stage 2 needs
+snapshots, and nothing was shared, so every extract URL Stage 1 visited (the seed and BOTH pages) went through the browser and `paginate_and_collect_html` twice.
+Now Stage 1 keeps their snapshots and API bucket and the Hydrator reuses them. Probe (local site, real Chromium, stubbed LLM): `/offers` loads 2 -> 1,
+identical records before and after. Second probe (Load-more button, `rel=next` paging, three detail pages): the same 18 records old and new, extractor calls 9 and 9,
+listings loaded 2 -> 1 (`/offers?page=2` 4 -> 2), 38.0 s -> 35.6 s. Remaining: LEAF-only pages are still visited once in Stage 2 only (correct); `paginate_and_collect_html` still probes `?page=2`
+on every page, including detail pages (seen as `/o/N?page=2` hits).
 
 **11. Router edge cases. Partly reproduced.**
 - Reproduced: `llm_classify_urls` keeps a key the model invented (`https://x.com/INVENTED` came back as `LEAF` alongside the real URLs); on an LLM error every
@@ -83,16 +83,16 @@ Stage 2 repeats it (`:2664`). Stage 1 only needs links. Fix: a light mode for St
   navigated; `seed_pairs = next_seeds[:50]` (`:2578`) drops further branches silently; batches run sequentially (`:376`).
 - Fix: ignore keys not in the batch; log truncation; batch concurrently.
 
-**12. Serper image blocklist false positives. Reproduced.** `serper.py:88` uses `host.endswith(bad)` with no dot boundary, so `netflix.com`, `fedex.com`,
+**12. FIXED (2026-12-23, commit 5c753e3) Serper image blocklist false positives. Reproduced.** The blocklist and Serper image lookup were removed; original finding: `serper.py:88` uses `host.endswith(bad)` with no dot boundary, so `netflix.com`, `fedex.com`,
 `dropbox.com`, `wix.com` and `premedium.com` returned blocked (via the entries `x.com` and `medium.com`). Fix: drop the bare `endswith(bad)` clause and keep
 `host == bad or host.endswith("." + bad)`.
 
-**13. Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:103-122`) uses substring in either direction: merchant `Emirates`
+**13. Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:54-73`) uses substring in either direction: merchant `Emirates`
 on `emiratesnbd.com`, `Noon` on `noonbank.com` and `Etihad` on `etihadcard.com` returned True (skipped, so no geo or image). Fix: require normalized
 equality or a whole-word match.
 
-**14. Serper failures are invisible and counted as calls. Reproduced.** `places_lookup` and `image_lookup` return `None` on any exception (`serper.py:190`,
-`:218`). Probe: with every request raising a 401, `enrich_records` logged only `geo: 0/3 (API: 1, cache hit: 2) · image: 0/3 (API: 1, cache hit: 2)`; no
+**14. Serper failures are invisible and counted as calls. Reproduced.** `places_lookup` returns `None` on any exception (`serper.py:140`).
+Probe (before the image removal): with every request raising a 401, `enrich_records` logged only `geo: 0/3 (API: 1, cache hit: 2) · image: 0/3 (API: 1, cache hit: 2)`; no
 failure was logged and the failed call counted as an API call. By code: the `None` is cached for that merchant for the rest of the job. Fix: count and log
 non-200s; stop after repeated auth or quota errors.
 
@@ -114,15 +114,14 @@ way, and a `--skip-crawl` rerun truncates the file at construction. Fix: JSONL, 
 
 ## Low
 
-18. `validate.py` is dead: not imported anywhere and not in the Dockerfile or compose; it reads `deals_output.json`, tells you to run `scraper.py`, and its
-    schema lacks `card_name` and `valid_*` (read from the file). Delete or update.
+18. FIXED (2026-12-23): `validate.py` deleted (dead: not imported, not in Dockerfile or compose).
 19. The loyalty prompt says `merchant    = the venue/partner` (`scrap.py:542`) but the schema field is `merchant_name`. By code, a `merchant` key is dropped by
     the `EMPTY_RECORD` allow-list and `_derive_merchant` falls back to the title. Not verified against a real model.
 20. `SKIP` regex (`:186`): `.docx` is not skipped while `.doc` is; `/registered-merchants` and `/login-offers` are skipped; the `^#` alternative returned
     False on `https://x.com/#a` (all reproduced).
 21. Hygiene (each checked in the files): tracebacks are returned to clients (`api.py:288`, `:365-370`); the Dockerfile has no `USER` directive, so the
-    container runs as root; `requirements.txt` uses `>=` everywhere; `@app.on_event("startup")` emits FastAPI's deprecation warning on import; dead code:
-    `fanned` (`scrap.py:710`) and the `pass` blocks (`api.py:327-328`, `scrap.py:2788-2792`); the CLI passes no `hydration_opts`, so it never runs Serper; there
+    container runs as root; `requirements.txt` uses `>=` everywhere; `@app.on_event("startup")` emits FastAPI's deprecation warning on import; dead code
+    (`fanned`, the two `max_pagination` `pass` blocks, unused test imports) was removed 2026-12-23; the CLI passes no `hydration_opts`, so it never runs Serper; there
     is no README; `scrap.py` is 3,074 lines with inline browser JS.
 
 ## Suggested order
