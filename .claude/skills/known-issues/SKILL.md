@@ -73,7 +73,8 @@ Fix: infer the page size from the item count or drop those keys.
 **10. FIXED (2026-12-23, this branch) Stage 2 reloaded and re-expanded pages Stage 1 had just expanded. Reproduced.** Cause: Stage 1 needs links, Stage 2 needs
 snapshots, and nothing was shared, so every extract URL Stage 1 visited (the seed and BOTH pages) went through the browser and `paginate_and_collect_html` twice.
 Now Stage 1 keeps their snapshots and API bucket and the Hydrator reuses them. Probe (local site, real Chromium, stubbed LLM): `/offers` loads 2 -> 1,
-identical records before and after. Remaining: LEAF-only pages are still visited once in Stage 2 only (correct); `paginate_and_collect_html` still probes `?page=2`
+identical records before and after. Second probe (Load-more button, `rel=next` paging, three detail pages): the same 18 records old and new, extractor calls 9 and 9,
+listings loaded 2 -> 1 (`/offers?page=2` 4 -> 2), 38.0 s -> 35.6 s. Remaining: LEAF-only pages are still visited once in Stage 2 only (correct); `paginate_and_collect_html` still probes `?page=2`
 on every page, including detail pages (seen as `/o/N?page=2` hits).
 
 **11. Router edge cases. Partly reproduced.**

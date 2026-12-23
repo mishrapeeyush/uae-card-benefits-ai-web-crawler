@@ -14,6 +14,10 @@ description: Use when writing or running tests, verifying a change without a ful
   assertions are about the wrong layer. `.pytest_cache/lastfailed` shows the same.
 - T3 `test_parallel_isolation` is an `async def`; the file's runner calls it with `asyncio.run` after T2, so it never runs while T2 fails. Run on its own
   (`asyncio.run(test_parallel_isolation())`) it passes.
+- No LLM or xAI spend is needed to test crawl logic: stub `scrap.llm_call` (router: answer by system prompt `navigation classifier`; extractor: parse `Offer X:` lines from the
+  prompt's `Main text (from DOM):` block), serve a local site from `http.server` (a `file://` or `127.0.0.1` seed is accepted), call `run_scrape(skip_crawl=False, ...)`, and
+  diff old vs new by loading `git show <rev>:scrap.py` as a second module. Count server hits per path to see page loads. Used for `known-issues` 3 and 10. This proves
+  plumbing and coverage, not LLM quality; near-duplicate wording from chunk overlap needs a real model.
 - Nothing covers pagination, fingerprinting, router parsing, fan-out or `card_filter`, date parsing, Serper helpers, or job cancel/orphan/delete.
 
 ## How to verify
