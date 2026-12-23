@@ -148,6 +148,7 @@ CONFIG = {
 
     "enable_filter_enum":          True,   # iterate filter chips/tabs per page
     "max_filter_chips":            60,     # hard cap on chips clicked per page
+    "page_expand_budget_s":        240,    # per page: filter/checkbox sweeps stop starting new clicks after this
     "max_numbered_sweep":          1000,   # iteration cap for elided-pager walk
 
     # Load-more loop: keep clicking '+' / Load-More until body text stops
@@ -372,13 +373,18 @@ Return ONLY a JSON object mapping each input URL string to its classification.
 """
 
 
-async def llm_classify_urls(query, url_items, log_fn):
+async def llm_classify_urls(query, url_items, log_fn, card_filter=""):
     result = {}
     bs = CONFIG["router_batch_size"]
     for i in range(0, len(url_items), bs):
         batch = url_items[i:i + bs]
+        card_line = (
+            f"Target card: \"{card_filter}\". Classify IGNORE any URL or link text that is "
+            f"clearly about a DIFFERENT specific card product (another card's own page or "
+            f"offers). Keep general offer listings, merchant/offer detail pages, and pages "
+            f"for the target card.\n\n" if card_filter else "")
         prompt = (
-            f"User is looking for: {query}\n\n"
+            f"User is looking for: {query}\n\n{card_line}"
             f"Classify each URL:\n"
             f"{json.dumps(batch, ensure_ascii=False, indent=2)}\n\n"
             f"Return a JSON object mapping url -> LEAF|BRANCH|BOTH|IGNORE."
@@ -467,14 +473,24 @@ def _build_card_context_block(page_card_hints, all_input_cards):
 {hint_line}"""
 
 
+_CARD_FILLER = {"credit", "card", "cards", "the", "by", "and", "&"}
+
+
+def _card_tokens(name):
+    return {t for t in re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).split()
+            if t not in _CARD_FILLER}
+
+
 def _card_matches_filter(card_name, card_filter):
-    """Case-insensitive substring match — tolerates filter='Solitaire'
-    vs LLM-emitted card_name='Mashreq Solitaire Credit Card'."""
+    """Match on word sets, ignoring 'credit card' filler and word order:
+    one name's words must all appear in the other's. Tolerates
+    filter='Solitaire' vs 'Mashreq Solitaire Credit Card' and 'Visa
+    Infinite' vs 'Infinite Visa'; 'Emirates NBD Platinum' does not match
+    'Emirates NBD Visa Infinite'."""
     if not card_filter:
         return True
-    a = (card_name or "").strip().lower()
-    b = card_filter.strip().lower()
-    return bool(a) and (a == b or b in a or a in b)
+    a, b = _card_tokens(card_name), _card_tokens(card_filter)
+    return bool(a) and bool(b) and (a <= b or b <= a)
 
 
 def _extract_once(url, snapshot, query,
@@ -792,10 +808,26 @@ def clean_text(s):
     return re.sub(r"\s+", " ", (s or "")).strip()
 
 
+_SECOND_LEVEL = {"com", "co", "net", "org", "gov", "edu", "ac"}
+
+
+def site_root(host_or_url):
+    """Registrable-style root: 'www.emiratesnbd.com' and
+    'lifestyle.emiratesnbd.com' both give 'emiratesnbd.com'; 'x.com.ae'
+    keeps three labels. Banks serve offers from sibling subdomains."""
+    h = (host_or_url or "").lower()
+    if "//" in h:
+        h = urlparse(h).netloc
+    h = h.split("@")[-1].split(":")[0].strip(".")
+    parts = h.split(".")
+    if len(parts) >= 3 and parts[-2] in _SECOND_LEVEL and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else h
+
+
 def same_domain(url, base):
     try:
-        n = urlparse(url).netloc.lower()
-        return n == base or n.endswith("." + base)
+        return site_root(url) == site_root(base)
     except Exception:
         return False
 
@@ -1568,7 +1600,9 @@ NEXT_PAGE_TEXT_SELECTORS = [
 NEXT_PAGE_TEXT_MATCHES = {"next", "next ›", "›", "»", "→", "next page", ">"}
 
 PAGE_PARAM_KEYS = ["page", "p", "pg", "pageNo", "pageNum",
-                   "page_number", "currentPage", "start", "offset", "from"]
+                   "page_number", "currentPage"]
+# start/offset/from are item offsets, not page numbers: stepping them by 1
+# re-fetches overlapping windows until the page cap.
 
 PAGE_PATH_RE = re.compile(r"(.*?/(?:page|p)/?)(\d+)(.*)", re.I)
 
@@ -1983,6 +2017,25 @@ async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
 
 
 # ========================= FILTER ENUMERATION =========================
+
+def _is_novel(html, seen_lines, min_new=0.10):
+    """True when at least `min_new` of this view's text lines are unseen so
+    far; the lines are then added to `seen_lines`. A filter view that only
+    re-lists offers already captured costs an LLM call and adds nothing."""
+    try:
+        text = BeautifulSoup(html, "html.parser").get_text("\n")
+    except Exception:
+        return True
+    lines = {re.sub(r"\s+", " ", l).strip().lower() for l in text.split("\n")}
+    lines = {l for l in lines if len(l) >= 20}
+    if not lines:
+        return False
+    new = lines - seen_lines
+    if len(new) / len(lines) < min_new:
+        return False
+    seen_lines |= new
+    return True
+
 #
 # Filters (category chips, tabs, dropdowns) often reveal *disjoint* sets of
 # offers on SPAs whose URL doesn't change. The enumerator finds chip-like
@@ -2022,6 +2075,8 @@ _DISCOVER_FILTERS_JS = r"""
   const candidates = document.querySelectorAll('div, ul, ol, nav, section');
   for (const parent of candidates) {
     if (seenParents.has(parent)) continue;
+    // Site menus and footer link lists are navigation, not result filters.
+    if (parent.closest('header, footer, [role=banner], [role=contentinfo], [role=menubar], [role=menu]')) continue;
     const kids = Array.from(parent.children).filter(c =>
       ['BUTTON','A','LI','DIV','SPAN'].includes(c.tagName));
     if (kids.length < 2 || kids.length > 12) continue;
@@ -2045,6 +2100,15 @@ _DISCOVER_FILTERS_JS = r"""
     if (!ok) continue;
     const numCount = labels.filter(l => /^\d+$/.test(l)).length;
     if (numCount >= labels.length - 1) continue;   // it's a pager, not filters
+    // Every item a real link to another page = a menu; link discovery
+    // already follows those, so clicking them here only burns time.
+    const anchors = kids.map(k => k.tagName === 'A' ? k : k.querySelector('a[href]')).filter(Boolean);
+    const navLike = anchors.length === kids.length && anchors.every(a => {
+      const h = a.getAttribute('href') || '';
+      if (!h || h.startsWith('#') || h.toLowerCase().startsWith('javascript')) return false;
+      try { return new URL(a.href).pathname !== location.pathname; } catch (e) { return false; }
+    });
+    if (navLike) continue;
     const grandparent = parent.parentElement || parent;
     if (!looksLikeResultArea(grandparent) && !looksLikeResultArea(parent)) continue;
 
@@ -2087,7 +2151,8 @@ async def _click_filter_chip(page, group_path, label_idx):
         return False
 
 
-async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
+async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn,
+                                  deadline=None, seen_lines=None):
     """
     Discover filter chip groups on the current page, then for each chip:
       1. Re-navigate to start_url (clean state).
@@ -2106,10 +2171,19 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
     tried = 0
     silent_log = lambda _m: None   # noqa: E731
 
+    if seen_lines is None:
+        seen_lines = set()
     for gi, g in enumerate(groups):
+        redundant = 0
         for li, label in enumerate(g.get("labels", [])):
+            if redundant >= 3:
+                log_fn(f"  ⏭ filter group {gi}: 3 views in a row added nothing new, skipping the rest")
+                break
             if tried >= cap:
                 log_fn(f"  ⏹ filter sweep cap reached ({cap})")
+                return out
+            if deadline and time.monotonic() > deadline:
+                log_fn("  ⏹ filter sweep stopped: page time budget used")
                 return out
             tried += 1
             try:
@@ -2143,6 +2217,10 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
                     continue
 
             seen_fps.add(fp)
+            if not _is_novel(html, seen_lines):
+                redundant += 1
+                continue
+            redundant = 0
             out.append((page.url, html))
             log_fn(f"  🎛 filter [{gi}.{li}] '{label[:30]}' → new view"
                    + (f" (+{n_extra} load-more)" if n_extra else ""))
@@ -2153,14 +2231,16 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn):
                 sfp = structural_fingerprint(sh)
                 if sfp not in seen_fps:
                     seen_fps.add(sfp)
-                    out.append((su, sh))
+                    if _is_novel(sh, seen_lines):
+                        out.append((su, sh))
             if len(sub_url) == 1:
                 sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
                 for su, sh in sub_click[1:]:
                     sfp = structural_fingerprint(sh)
                     if sfp not in seen_fps:
                         seen_fps.add(sfp)
-                        out.append((su, sh))
+                        if _is_novel(sh, seen_lines):
+                            out.append((su, sh))
                 sub_sweep = await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log)
                 out.extend(sub_sweep)
     return out
@@ -2181,7 +2261,8 @@ async def _toggle_checkbox(page, group_path, cb_idx):
         return False
 
 
-async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_fn):
+async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_fn,
+                                      deadline=None, seen_lines=None):
     """
     For sites whose filters are <input type="checkbox"> sidebars (Mashreq
     Category sidebar — Dining / Hotel / Shopping / etc):
@@ -2205,9 +2286,16 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
 
     for gi, g in enumerate(groups):
         heading = g.get("heading") or f"group{gi}"
+        redundant = 0
         labels = g.get("labels", [])
         initial_checked = g.get("checked_initial", [])
         for li, label in enumerate(labels):
+            if redundant >= 3:
+                log_fn(f"  ⏭ checkbox group {heading}: 3 views in a row added nothing new, skipping the rest")
+                break
+            if deadline and time.monotonic() > deadline:
+                log_fn("  ⏹ checkbox sweep stopped: page time budget used")
+                return out
             if tried >= cap:
                 log_fn(f"  ⏹ checkbox sweep cap reached ({cap})")
                 return out
@@ -2273,6 +2361,10 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
                     continue
 
             seen_fps.add(fp)
+            if not _is_novel(html, seen_lines):
+                redundant += 1
+                continue
+            redundant = 0
             out.append((page.url, html))
             log_fn(f"  ☑ checkbox [{heading}/{li}] '{label[:30]}' → new view"
                    + (f" (+{n_extra} load-more)" if n_extra else ""))
@@ -2283,14 +2375,16 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
                 sfp = structural_fingerprint(sh)
                 if sfp not in seen_fps:
                     seen_fps.add(sfp)
-                    out.append((su, sh))
+                    if _is_novel(sh, seen_lines):
+                        out.append((su, sh))
             if len(sub_url) == 1:
                 sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
                 for su, sh in sub_click[1:]:
                     sfp = structural_fingerprint(sh)
                     if sfp not in seen_fps:
                         seen_fps.add(sfp)
-                        out.append((su, sh))
+                        if _is_novel(sh, seen_lines):
+                            out.append((su, sh))
     return out
 
 
@@ -2315,6 +2409,7 @@ async def paginate_and_collect_html(page, start_url, log_fn=log,
     filter sidebar to enumerate, and discovery alone costs a JS evaluate +
     O(N) DOM walks per page.
     """
+    deadline = time.monotonic() + CONFIG["page_expand_budget_s"]
     load_more_clicked = False
     try:
         load_more_clicked = await expand_initial(page, log_fn)
@@ -2373,12 +2468,16 @@ async def paginate_and_collect_html(page, start_url, log_fn=log,
     elif len(all_pages) == 1 and load_more_clicked:
         log_fn("  ⏭ skipping last-ditch ?page=2 (infinite-scroll site)")
 
+    seen_lines = set()
+    for _u, _h in all_pages:
+        _is_novel(_h, seen_lines)
+
     if skip_filter_enum:
         log_fn(f"  ⏭ filter/checkbox enum skipped (LEAF page)")
     if CONFIG.get("enable_filter_enum", True) and not skip_filter_enum:
         try:
             filter_pages = await _enumerate_filter_views(
-                page, start_url, start_fp, seen_fps, log_fn,
+                page, start_url, start_fp, seen_fps, log_fn, deadline, seen_lines,
             )
             all_pages.extend(filter_pages)
         except Exception as e:
@@ -2386,7 +2485,7 @@ async def paginate_and_collect_html(page, start_url, log_fn=log,
 
         try:
             cb_pages = await _enumerate_checkbox_filters(
-                page, start_url, start_fp, seen_fps, log_fn,
+                page, start_url, start_fp, seen_fps, log_fn, deadline, seen_lines,
             )
             all_pages.extend(cb_pages)
         except Exception as e:
@@ -2477,7 +2576,7 @@ class URLCollector:
         # seeds: list of (url, card_name) tuples
         self.seeds = seeds
         self.query = query
-        self.domain = urlparse(seeds[0][0]).netloc.lower()
+        self.domain = site_root(seeds[0][0])
         self.visited = set()
         self.vlock = asyncio.Lock()
         self.queue = asyncio.Queue()
@@ -2594,7 +2693,7 @@ class URLCollector:
         return list(self.discovered.values())
 
 
-async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
+async def stage1_crawl_and_classify(seeds, query, max_iterations=3, card_filter=""):
     """
     seeds: [(url, card_name), ...]
     Returns (extract_urls_sorted, branch_urls_sorted, url_to_cards_dict,
@@ -2627,7 +2726,7 @@ async def stage1_crawl_and_classify(seeds, query, max_iterations=3):
             break
 
         log(f"Classifying {len(unseen)} new URLs with router...")
-        new_class = await llm_classify_urls(query, unseen, log)
+        new_class = await llm_classify_urls(query, unseen, log, card_filter)
         classifications.update(new_class)
 
         next_seeds = []
@@ -2874,6 +2973,10 @@ async def run_scrape(*, seeds, query, output_dir=None,
             raise RuntimeError("XAI_API_KEY environment variable not set")
 
         all_input_cards = {c for (_, c) in seeds if c}
+        if not card_filter and len(all_input_cards) == 1:
+            # One card in the request: deals the page ties to another card
+            # must not be stamped with this card's id.
+            card_filter = next(iter(all_input_cards))
         log(f"Output dir:   {output_dir}")
         log(f"Seeds:        {seeds}")
         log(f"Input cards:  {sorted(all_input_cards)}")
@@ -2892,7 +2995,7 @@ async def run_scrape(*, seeds, query, output_dir=None,
             log(f"\n{'=' * 60}\nSTAGE 1: CRAWL + CLASSIFY\n{'=' * 60}")
             log(f"Query:  {query}")
             leaf_urls, branch_urls, url_to_cards, leaf_only_set, preloaded = await stage1_crawl_and_classify(
-                seeds, query, max_iterations=max_iterations,
+                seeds, query, max_iterations=max_iterations, card_filter=card_filter,
             )
             (output_dir / CONFIG["leaf_file"]).write_text(
                 json.dumps(leaf_urls, indent=2, ensure_ascii=False), encoding="utf-8")

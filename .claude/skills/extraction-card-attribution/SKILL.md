@@ -32,9 +32,12 @@ source hostname, else `"Unknown"`.
 2. Python fans out empty ones (`_fanout_universe_for`), first match wins: `card_filter` (just that card); `crawl_set` mode with page hints (the cards whose
    crawl reached the URL); all input cards; page hints; `[""]`. Checked with a stubbed model: with no input cards the hints are used, with neither the
    card is `""`.
-3. `card_filter` is a case-insensitive substring match in either direction (`_card_matches_filter`). It drops records the model tied to a
-   different card. **Without `card_filter`, explicit other-card records are kept**, and the API's `_hydrate_one` stamps the single request
-   `card_id` on every record regardless of `card_name` (`known-issues` 2).
+3. `card_filter` drops records the model tied to a different card. `run_scrape` sets it to the card name automatically when the request has exactly
+   one card and no explicit `card_filter` (which is the bnfits payload), so another card's deal is no longer stamped with this card's id. Matching
+   (`_card_matches_filter`) compares word sets, ignoring "credit card", "the", "by", "and" and word order; one name's words must all be inside the other's
+   (`Solitaire` ~ `Mashreq Solitaire Credit Card`, `Visa Infinite` ~ `Infinite Visa`; `Emirates NBD Platinum` !~ `Emirates NBD Visa Infinite`). Deals naming
+   no card are kept and fanned out to the request card. The router also gets the target card and marks other cards' own pages IGNORE (`llm_classify_urls`).
+   Multi-card seeds without a filter keep the old behaviour (`known-issues` 2).
 4. `program_name` and `tier` add a loyalty block with a broad definition of "benefit" (experiences, redemptions, tier perks, earn
    accelerators) and, for a tier, an inclusive lower-tier rule. Tier filtering is done only by the model; Python never re-checks it.
    The loyalty block names the field `merchant` where the schema field is `merchant_name`.

@@ -26,7 +26,7 @@ route has auth.
 - Fix: allow only http/https; resolve the host and reject private, loopback, link-local and metadata ranges (recheck after redirects); require an
   API key or keep the service on an internal network.
 
-**2. Other-card records are stamped with this request's `card_id`. Reproduced (stubbed `llm_call`).** `scrap.py:641-651` (`_clean_and_fanout`) drops
+**2. FIXED (2026-12-23, this branch) for single-card requests. Other-card records were stamped with this request's `card_id`. Reproduced (stubbed `llm_call`).** `run_scrape` now defaults `card_filter` to the one card; probe: seed `Platinum` with the model returning Gold, Platinum, no-card and Gold-exclusive deals gave only Platinum and the no-card deal. Multi-card seeds are unchanged. Original finding: `scrap.py:641-651` (`_clean_and_fanout`) drops
 explicit other-card records only when `card_filter` is set; `_hydrate_one` (`scrap.py:2951`) ignores `card_name` and stamps the request `card_id`;
 the API exposes `card_name` and `card_filter` as separate optional fields (`api.py:65-66`). Probe: seed card `Platinum`, no `card_filter`, model returns
 `Gold`, `Platinum` and empty-card records: all three came out hydrated with `card_id=card-1`. With `card_filter="Platinum"` the Gold record was dropped.
@@ -62,13 +62,10 @@ mutating global `CONFIG` per job.
 location and terms (Dubai Mon-Thu vs Abu Dhabi Fri-Sun) produced an identical hash, so the second is dropped. Fix: include location and a
 terms/description digest.
 
-**8. A `www.` seed rejects its own site. Reproduced.** `URLCollector.domain` is the seed's full netloc (`:2422`); `same_domain` (`:737`) needs equality or a
-`.suffix`. With base `www.emiratesnbd.com`, `emiratesnbd.com` and `deals.emiratesnbd.com` returned False. Fix: compare registrable domains.
+**8. FIXED (2026-12-23, this branch) A `www.` seed rejected its own site and sibling subdomains. Reproduced.** `same_domain` now compares `site_root()` (registrable-style root,
+three labels for `x.com.ae` style), so `www.emiratesnbd.com` accepts `lifestyle.emiratesnbd.com`; `evil.com/emiratesnbd.com` and `notemiratesnbd.com` are still rejected (probe).
 
-**9. Offset-style paging advances by 1. Reproduced (real browser).** `PAGE_PARAM_KEYS` includes `start`, `offset`, `from` (`:1512`); `_next_url_by_param` adds 1
-(`?offset=0` gives `?offset=1`, `?start=20` gives `?start=21`). Against a local server returning overlapping 5-item windows, `_paginate_by_url` fetched
-`offset=0,1,2,3,4,5` and kept going until the cap (lowered to 6 for the probe). With the default cap the same loop would run up to 1000 pages (by code).
-Fix: infer the page size from the item count or drop those keys.
+**9. FIXED (2026-12-23, this branch) Offset-style paging advanced by 1. Reproduced (real browser).** `start`, `offset` and `from` were removed from `PAGE_PARAM_KEYS`; they are item offsets, not page numbers.
 
 **10. FIXED (2026-12-23, this branch) Stage 2 reloaded and re-expanded pages Stage 1 had just expanded. Reproduced.** Cause: Stage 1 needs links, Stage 2 needs
 snapshots, and nothing was shared, so every extract URL Stage 1 visited (the seed and BOTH pages) went through the browser and `paginate_and_collect_html` twice.

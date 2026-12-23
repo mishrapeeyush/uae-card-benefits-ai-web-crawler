@@ -11,15 +11,19 @@ Runs on every page in both Stage 1 and Stage 2 and returns a list of `(url, html
    then the JS "+" detector `PLUS_BUTTON_JS`) until body text stops growing (`load_more_growth_tolerance` 100 chars, 2 stale rounds,
    `max_load_more_iterations` 40); then accordions (`ACCORDION_SELECTORS`, cap `max_accordion_clicks` 25). Returns whether a load-more
    was clicked.
-2. `_paginate_by_url`: increments a page-like query param (`PAGE_PARAM_KEYS`: page, p, pg, pageNo, pageNum, page_number, currentPage,
-   start, offset, from) or a `/page/N` path segment, by 1. Stops on HTTP >= 400, duplicate fingerprint or `max_pagination_pages`.
+2. `_paginate_by_url`: increments a page-like query param (`PAGE_PARAM_KEYS`: page, p, pg, pageNo, pageNum, page_number, currentPage;
+   `start`/`offset`/`from` were removed, `known-issues` 9) or a `/page/N` path segment, by 1. Stops on HTTP >= 400, duplicate fingerprint or `max_pagination_pages`.
 3. If still one page: `_paginate_by_click` (rel=next link, next-arrow selectors, then numbered "current+1" using an active marker).
 4. If still one page: `_sweep_numbered_pages_fp` (elided pagers such as `1 2 3 … 23` with no active marker; re-discovers visible numbers
    after each click).
 5. If still one page and no load-more was clicked: guess `?page=2` (`_first_url_with_page_param`).
-6. Unless the URL is strictly LEAF: `_enumerate_filter_views` (button/anchor/tab groups, up to 6 groups) and
+6. Unless the URL is strictly LEAF: `_enumerate_filter_views` (button/anchor/tab groups, up to 6 groups; groups inside `header`/`footer`/`[role=banner|contentinfo|menu]`,
+   and groups where every item is a link to another page, are treated as site navigation and skipped) and
    `_enumerate_checkbox_filters` (sidebar checkboxes). Per chip: re-navigate to the start URL, `expand_initial`, click, settle, exhaust
-   load-more, then paginate under that state. Cap `max_filter_chips` 60, counted separately in each of the two enumerators.
+   load-more, then paginate under that state. Cap `max_filter_chips` 60, counted separately in each of the two enumerators. Also `page_expand_budget_s` (240 s from the start of
+   `paginate_and_collect_html`; no new chip starts after it), and a view is kept only if >= 10% of its text lines are new (`_is_novel`); 3 non-novel views in a row
+   end that group. Measured on real pages (2026-12): ADIB's 404 page spent 160 s clicking menu items before, 23 s after; Mashreq tabs (Accounts, Cards, Loans, Transfers)
+   are still found as real content views; a synthetic site's redundant category chips were dropped.
 
 Every strategy dedupes on `structural_fingerprint`: an md5 of the text of result-like containers (`main`, `article`, `[class*=deal|offer|card|tile|result|item]`,
 `li`, `tr`; 10-800 chars; nav/header/footer removed; first 300 chunks). `settle_after_pagination` polls it until it differs from the
@@ -29,7 +33,7 @@ previous fingerprint and is stable for `pagination_stable_polls` (2) polls withi
 
 - `SKIP` regex drops non-page links: `.pdf|.zip|images|video|.exe|.doc|.xls`, `mailto:`, `tel:`, `javascript:`, `/login`, `/signup`,
   `/register`, `/logout`, `/search?`, `/share?`. It is a substring match, so `/registered-merchants` is skipped and `.docx`/`.xlsx` are not.
-- `URLCollector.ok` also requires `same_domain` against the first seed's full netloc (see `known-issues` 8).
+- `URLCollector.ok` also requires `same_domain` against the first seed's `site_root` (registrable-style root, so sibling subdomains such as `lifestyle.emiratesnbd.com` pass; `known-issues` 8).
 
 ## Page snapshot (`build_page_snapshot`)
 
