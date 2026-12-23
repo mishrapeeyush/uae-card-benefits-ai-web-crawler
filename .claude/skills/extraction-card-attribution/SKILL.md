@@ -1,0 +1,43 @@
+---
+name: extraction-card-attribution
+description: Use when changing the LLM prompts, SCHEMA_DESC or EMPTY_RECORD, card_name fan-out, card_filter, loyalty program or tier filtering, date parsing, merchant fallback, _hydrate_one field mapping, or when records are missing, duplicated or attached to the wrong card.
+---
+
+# Extraction and card attribution (`extract_with_llm`)
+
+## Prompt and parsing
+
+- System prompt `EXTRACTOR_SYSTEM` + `SCHEMA_DESC`. User block: goal, optional card-filter block, optional loyalty block, URL, card-context
+  block, page title, page text (capped 50,000 chars), 30 headings, 20 images, 20 CTA links, up to 5 intercepted API payloads cut to 6,000 chars.
+- If the DOM call yields nothing and API data exists, one retry with an API-only prompt (12,000 chars of API data).
+- `parse_json` strips code fences and takes the first `{`/`[` to the last `]`/`}`. A reply cut off at `extractor_max_tokens` (32,000) is invalid
+  JSON; `extract_with_llm` catches every exception, logs it and returns `[]` for that snapshot with no retry.
+- Model for router and extractor: `grok-4-1-fast-reasoning` through the OpenAI client at `https://api.x.ai/v1`.
+
+## Schema
+
+`EMPTY_RECORD` is the allow-list: any other key in the model's output is dropped silently. A new LLM-visible field goes into both
+`SCHEMA_DESC` and `EMPTY_RECORD`. `valid_from`/`valid_until` are date strings from the model, converted by `_parse_date_to_ms` to UTC epoch ms
+(day-first formats are tried before month-first, so `01/02/2026` is 1 Feb); unparseable gives 0. The page value wins over the request-level
+fallback in `_hydrate_one`. `_derive_merchant`: `merchant_name`, else the title minus offer-style leaders ("Dine at X" gives X), else the
+source hostname, else `"Unknown"`.
+
+## Card attribution
+
+1. The model sets `card_name` only when the page explicitly names a card; otherwise it leaves it empty.
+2. Python fans out empty ones (`_fanout_universe_for`), first match wins: `card_filter` (just that card); `crawl_set` mode with page hints (the cards whose
+   crawl reached the URL); all input cards; page hints; `[""]`. Checked with a stubbed model: with no input cards the hints are used, with neither the
+   card is `""`.
+3. `card_filter` is a case-insensitive substring match in either direction (`_card_matches_filter`). It drops records the model tied to a
+   different card. **Without `card_filter`, explicit other-card records are kept**, and the API's `_hydrate_one` stamps the single request
+   `card_id` on every record regardless of `card_name` (`known-issues` 2).
+4. `program_name` and `tier` add a loyalty block with a broad definition of "benefit" (experiences, redemptions, tier perks, earn
+   accelerators) and, for a tier, an inclusive lower-tier rule. Tier filtering is done only by the model; Python never re-checks it.
+   The loyalty block names the field `merchant` where the schema field is `merchant_name`.
+
+## Hydration shape (`_hydrate_one`)
+
+`card_id, title, merchant, merchant_image_url, benefit_type, category, value, bank_id, location, source_url, benefits_url, description, terms,
+scrape_type, benefit_latitude, benefit_longitude, valid_from, valid_until, created_at, updated_at` (epoch ms). Names mirror the Go BSON tags
+of the `Benefits` struct (per the `_test_api.py` docstring; the struct itself is not in this repo), and `test_hydrate_to_benefits` pins them. `card_name`,
+`needs_geocoding`, `is_chain` and `merchant_name` are not in the hydrated output.

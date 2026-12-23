@@ -1,0 +1,131 @@
+---
+name: known-issues
+description: Use before changing crawler or API behaviour, when fixing a bug, reviewing a change, estimating risk, or when records are missing, wrong, duplicated or a job is slow or costly. Holds the audited list of open defects with evidence, locations and fixes.
+---
+
+# Known issues (audit)
+
+Audited at commit `b63acad` on 2026-12-18: every tracked source file read in full, every cited line anchor re-checked against the file, and the
+behaviours below run as probes. Status is OPEN unless marked FIXED (date, commit).
+
+Evidence labels: **Reproduced** = a probe I ran showed it. **By code** = traced from the source and not executed; treat as unproven. Probes used a
+stubbed `llm_call`/`run_scrape`, a local HTTP server on 127.0.0.1 and a headless Chromium (playwright's `chromium-1243` build); no real site, real LLM or
+Serper call was made, and no live scrape was run. Anything that depends on real sites or real model output is marked **not verified**.
+Line numbers are anchors: re-grep before relying on them. When you fix an item, mark it FIXED here; when you find a new one, add it with a label.
+
+## High
+
+**1. No URL validation or auth; `file://` and internal seeds are accepted and crawled. Reproduced.** `api.py:60` `url: str` is unvalidated and no
+route has auth.
+- With a stubbed scraper, `POST /scrape/jobs` returned 202 for `file:///etc/passwd`, `http://169.254.169.254/latest/meta-data/` and
+  `http://localhost:8000/healthz`; `GET /scrape/jobs` returned 200 with no credentials; `DELETE` is equally open.
+- `URLCollector.ok()` returned True for a `file://` seed and for the metadata-IP seed (for `file://` the seed domain is `''`, which equals itself).
+- In headless Chromium, after the `goto` the workers perform, `paginate_and_collect_html` captured a local `file://` page and
+  `build_page_snapshot(...)["text"]` contained its text, which is the field sent to the LLM.
+- Not verified: a fetch of the real metadata endpoint (no cloud host here); the LLM call and the response leg (stubbed).
+- Fix: allow only http/https; resolve the host and reject private, loopback, link-local and metadata ranges (recheck after redirects); require an
+  API key or keep the service on an internal network.
+
+**2. Other-card records are stamped with this request's `card_id`. Reproduced (stubbed `llm_call`).** `scrap.py:641-651` (`_clean_and_fanout`) drops
+explicit other-card records only when `card_filter` is set; `_hydrate_one` (`scrap.py:2951`) ignores `card_name` and stamps the request `card_id`;
+the API exposes `card_name` and `card_filter` as separate optional fields (`api.py:65-66`). Probe: seed card `Platinum`, no `card_filter`, model returns
+`Gold`, `Platinum` and empty-card records: all three came out hydrated with `card_id=card-1`. With `card_filter="Platinum"` the Gold record was dropped.
+Fix: in the API default `card_filter = card_name` when empty, or drop records whose non-empty `card_name` does not match the request card.
+
+**3. Silent loss of offers on large pages. Reproduced.**
+- Input: `build_page_snapshot` truncates page text to `snapshot_text_cap` 50,000 chars (`scrap.py:159`, `:2403`; the prompt cuts again at `:594`).
+  Probe: a `<main>` with about 190,000 chars of 5,000 offers gave a 50,000-char snapshot that contained the first offer and not the last.
+- Output: `extractor_max_tokens` is 32,000 (`:171`). Probe: a truncated JSON reply raises `JSONDecodeError` in `parse_json`; `extract_with_llm` catches every
+  exception (`:717-719`) and returns `[]`, so that snapshot yields no records. By code: there is no retry on this path.
+- A Load-More page expanded to many cards is one snapshot (`paginate_and_collect_html` returns the DOM after expansion). Not verified: how often real
+  pages reach either cap (grep a real run log for `extraction failed`).
+- Fix: chunk snapshots by container or card boundary; retry a parse failure with a split chunk; add a `partial` flag to `stats`.
+
+**4. No budget, deadline or concurrency limit. By code.**
+- Caps from `CONFIG`: `max_pagination_pages` 1000 (`:143`), `max_numbered_sweep` 1000 (`:151`), `max_filter_chips` 60 (`:150`, a separate count in each of the
+  chip and checkbox enumerators, `:2047` and `:2144`), `max_url_list` 5000 (`:170`), `max_pages` 1500 (`:134`). There is no wall-clock timeout and no token or cost
+  ceiling; the cost estimate is computed after the run with hard-coded prices (`:2889-2890`).
+- Each job starts its own Chromium with 12 tabs: one per Stage 1 iteration that has queued URLs, plus one in Stage 2. Only LLM calls share a semaphore
+  (`:95-102`). `docker-compose.yml` sets a 4G memory limit and a 2G `/tmp` tmpfs and its comment sizes 12 tabs for one job.
+- Not verified: that tmpfs usage counts against the container memory limit (Docker behaviour, not tested here); real memory use per job.
+- Fix: a per-job deadline and max-LLM-calls/snapshots budget in `run_scrape`; a job-level semaphore (1-2 concurrent browsers); TTL cleanup of finished jobs.
+
+## Medium
+
+**5. DELETE on a running job resurrects state. Reproduced.** `api.py:444-455` pops the task, cancels it and removes the dir. The cancelled `_run_job` then
+runs its `CancelledError` handler (`:274-281`), whose `_write_state` does `mkdir(parents=True)` and writes `failed`. Observed: dir absent right after
+DELETE, present 0.5 s later with status `failed`; three such dirs were left in the temp dir by my own probes. Fix: skip the write when the job was
+deleted, or write only if the dir still exists.
+
+**6. `headless` and `max_pagination` are no-ops. Reproduced.** `run_scrape` (`scrap.py:2757-2792`) accepts both and never uses them (a grep shows the only
+uses of `headless` and `max_pagination_pages` read `CONFIG`); `api.py:327-328` is an `if ...: pass`. A stubbed run received `headless=True`. Do not fix by
+mutating global `CONFIG` per job.
+
+**7. Dedup collapses distinct offers. Reproduced.** `record_hash` (`:745`) is card|merchant|title|value. Same merchant, title and value with different
+location and terms (Dubai Mon-Thu vs Abu Dhabi Fri-Sun) produced an identical hash, so the second is dropped. Fix: include location and a
+terms/description digest.
+
+**8. A `www.` seed rejects its own site. Reproduced.** `URLCollector.domain` is the seed's full netloc (`:2422`); `same_domain` (`:737`) needs equality or a
+`.suffix`. With base `www.emiratesnbd.com`, `emiratesnbd.com` and `deals.emiratesnbd.com` returned False. Fix: compare registrable domains.
+
+**9. Offset-style paging advances by 1. Reproduced (real browser).** `PAGE_PARAM_KEYS` includes `start`, `offset`, `from` (`:1512`); `_next_url_by_param` adds 1
+(`?offset=0` gives `?offset=1`, `?start=20` gives `?start=21`). Against a local server returning overlapping 5-item windows, `_paginate_by_url` fetched
+`offset=0,1,2,3,4,5` and kept going until the cap (lowered to 6 for the probe). With the default cap the same loop would run up to 1000 pages (by code).
+Fix: infer the page size from the item count or drop those keys.
+
+**10. The full pagination/filter engine runs twice per page. By code.** Stage 1 calls `paginate_and_collect_html` without `skip_filter_enum` (`:2478`);
+Stage 2 repeats it (`:2664`). Stage 1 only needs links. Fix: a light mode for Stage 1, or reuse its snapshots.
+
+**11. Router edge cases. Partly reproduced.**
+- Reproduced: `llm_classify_urls` keeps a key the model invented (`https://x.com/INVENTED` came back as `LEAF` alongside the real URLs); on an LLM error every
+  URL in the batch is `BOTH`.
+- By code: `stage1_crawl_and_classify` iterates all of `new_class` (`:2563-2571`), so an invented `LEAF`/`BOTH` key is added to the extract set and later
+  navigated; `seed_pairs = next_seeds[:50]` (`:2578`) drops further branches silently; batches run sequentially (`:376`).
+- Fix: ignore keys not in the batch; log truncation; batch concurrently.
+
+**12. Serper image blocklist false positives. Reproduced.** `serper.py:88` uses `host.endswith(bad)` with no dot boundary, so `netflix.com`, `fedex.com`,
+`dropbox.com`, `wix.com` and `premedium.com` returned blocked (via the entries `x.com` and `medium.com`). Fix: drop the bare `endswith(bad)` clause and keep
+`host == bad or host.endswith("." + bad)`.
+
+**13. Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:103-122`) uses substring in either direction: merchant `Emirates`
+on `emiratesnbd.com`, `Noon` on `noonbank.com` and `Etihad` on `etihadcard.com` returned True (skipped, so no geo or image). Fix: require normalized
+equality or a whole-word match.
+
+**14. Serper failures are invisible and counted as calls. Reproduced.** `places_lookup` and `image_lookup` return `None` on any exception (`serper.py:190`,
+`:218`). Probe: with every request raising a 401, `enrich_records` logged only `geo: 0/3 (API: 1, cache hit: 2) · image: 0/3 (API: 1, cache hit: 2)`; no
+failure was logged and the failed call counted as an API call. By code: the `None` is cached for that merchant for the rest of the job. Fix: count and log
+non-200s; stop after repeated auth or quota errors.
+
+**15. Click strategies can navigate the tab away; paging leaves the tab on a different URL. Reproduced (real browser).**
+- Load-more selectors include `button:has-text('More')` (`:882`); accordion selectors include `[aria-expanded='false']`, `button:has-text('Terms')` and `summary`
+  (`:859-875`). Only the JS "+" path checks for navigation and goes back (`:1317-1327`). Probe: a page whose `More` button runs `location.href='/other'`: after
+  `expand_initial` the tab URL was `/other` and the captured HTML was the other page, which the caller would record under the original URL.
+- Probe: a server that returns identical content for every `?page=N`: `paginate_and_collect_html` returned 1 snapshot and left the tab on `...?page=2`.
+  By code, the click-paging and fingerprint-sweep steps then run against that tab with `start_url` bookkeeping (`:2277-2290`); the filter enumerators
+  re-navigate to `start_url` themselves.
+- Fix: compare `page.url` after each click pass; restrict `aria-expanded` to non-nav containers; renavigate to `start_url` between strategies.
+
+**16. Tests. Reproduced.** See `testing`: T2 fails with `KeyError: 'card_id'`; the file's runner stops there so T3 never runs (T3 passes when run alone);
+pytest is missing; nothing covers the logic where most of these bugs live.
+
+**17. `output.json` is invalid JSON until the run completes. Reproduced (init state).** `Hydrator.__init__` writes `[` (`:2615`); the closing `]` is written
+only after `run()` finishes (`:2731`). Probe: right after construction the file is `'[\n'` and `json.loads` raises. By code, a crash or cancel mid-run leaves it that
+way, and a `--skip-crawl` rerun truncates the file at construction. Fix: JSONL, or write a temp file and rename on completion.
+
+## Low
+
+18. `validate.py` is dead: not imported anywhere and not in the Dockerfile or compose; it reads `deals_output.json`, tells you to run `scraper.py`, and its
+    schema lacks `card_name` and `valid_*` (read from the file). Delete or update.
+19. The loyalty prompt says `merchant    = the venue/partner` (`scrap.py:542`) but the schema field is `merchant_name`. By code, a `merchant` key is dropped by
+    the `EMPTY_RECORD` allow-list and `_derive_merchant` falls back to the title. Not verified against a real model.
+20. `SKIP` regex (`:186`): `.docx` is not skipped while `.doc` is; `/registered-merchants` and `/login-offers` are skipped; the `^#` alternative returned
+    False on `https://x.com/#a` (all reproduced).
+21. Hygiene (each checked in the files): tracebacks are returned to clients (`api.py:288`, `:365-370`); the Dockerfile has no `USER` directive, so the
+    container runs as root; `requirements.txt` uses `>=` everywhere; `@app.on_event("startup")` emits FastAPI's deprecation warning on import; dead code:
+    `fanned` (`scrap.py:710`) and the `pass` blocks (`api.py:327-328`, `scrap.py:2788-2792`); the CLI passes no `hydration_opts`, so it never runs Serper; there
+    is no README; `scrap.py` is 3,074 lines with inline browser JS.
+
+## Suggested order
+
+1. Findings 1 and 2 (security, data correctness; small changes). 2. Findings 3 and 4 (silent loss, runaway cost). 3. Findings 5, 6, 8, 12, 13 (small,
+contained). 4. Fix the tests (16) and add unit tests for the pure functions, then 7, 9, 10, 11, 15 behind them.
