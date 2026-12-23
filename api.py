@@ -92,11 +92,10 @@ class ScrapeRequest(BaseModel):
                                          "deals whose page doesn't name a card.")
     headless: bool = Field(True, description="Run browser headless (set false to debug).")
 
-    # Optional — Serper enrichment (geo + missing merchant image)
+    # Optional — Serper enrichment (geo backfill)
     enrich_serper: bool = Field(True,
                                 description="Run post-hydration Serper enrichment "
-                                            "(Places for lat/long, Images for missing "
-                                            "merchant_image_url). Requires SERPER_API_KEY "
+                                            "(Places for lat/long). Requires SERPER_API_KEY "
                                             "env var or serper_api_key on this request.")
     serper_api_key: str = Field("",
                                 description="Per-request override for the Serper API key. "

@@ -19,7 +19,7 @@ description: Use when writing or running tests, verifying a change without a ful
 ## How to verify
 
 - The pure functions are cheap to test directly: `_next_url_by_param`, `same_domain`, `SKIP`, `_parse_date_to_ms`, `parse_json`,
-  `_card_matches_filter`, `record_hash`, `_derive_merchant`, `serper._is_bad_image_host`, `serper._is_self_referential`. Import `scrap` with
+  `_card_matches_filter`, `record_hash`, `_derive_merchant`, `serper._is_self_referential`, `imagecheck._judge` (feed it generated Pillow images; `check_image_url` needs a local HTTP server and `imagecheck._host_is_public` patched, since loopback is rejected). Import `scrap` with
   `XAI_API_KEY` set to a stub.
 - API behaviour: `fastapi.testclient.TestClient` with `api.scrap.run_scrape` replaced by an async stub (as `_test_api.py` does). Job dirs land in the
   system temp dir as `scrape-job-*`; delete the ones your probe made.

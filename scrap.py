@@ -2863,27 +2863,30 @@ async def run_scrape(*, seeds, query, output_dir=None,
         out_file = output_dir / CONFIG["output_file"]
         records = json.loads(out_file.read_text()) if out_file.exists() else []
 
-        # ---- STAGE 3: Serper enrichment (geo + image backfill) ----
-        # Only runs when hydration_opts was provided (i.e. records are in
-        # the Benefits-shaped format with merchant / merchant_image_url /
-        # benefit_latitude / benefit_longitude fields) AND the caller
-        # didn't disable it AND we have an API key.
-        if enrich_serper and hydration_opts and records:
-            import serper as _serper
-            api_key = (serper_api_key or _serper.get_api_key())
-            if api_key:
-                log(f"\n{'=' * 60}\nSTAGE 3: SERPER ENRICHMENT\n{'=' * 60}")
-                records = await _serper.enrich_records(
-                    records, api_key=api_key, log_fn=log,
-                )
-                # Persist enriched records back to disk so the on-disk
-                # file matches what the API returns.
-                out_file.write_text(
-                    json.dumps(records, indent=2, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-            else:
-                log("  ⏭ Serper enrichment skipped (SERPER_API_KEY not set)")
+        # ---- STAGE 3: image check + Serper geo, run in parallel ----
+        # They touch different fields (merchant_image_url/image_ok vs
+        # benefit_latitude/longitude) of the same record dicts, in place.
+        # Only runs when hydration_opts was provided (records are in the
+        # Benefits-shaped format). Serper also needs the caller not to
+        # have disabled it and an API key.
+        if hydration_opts and records:
+            import imagecheck as _imagecheck
+            stage3 = [_imagecheck.validate_records(records, log_fn=log)]
+            if enrich_serper:
+                import serper as _serper
+                api_key = (serper_api_key or _serper.get_api_key())
+                if api_key:
+                    log(f"\n{'=' * 60}\nSTAGE 3: IMAGE CHECK + SERPER GEO\n{'=' * 60}")
+                    stage3.append(_serper.enrich_records(
+                        records, api_key=api_key, log_fn=log))
+                else:
+                    log("  ⏭ Serper enrichment skipped (SERPER_API_KEY not set)")
+            await asyncio.gather(*stage3)
+            # Persist back so the on-disk file matches what the API returns.
+            out_file.write_text(
+                json.dumps(records, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
 
         elapsed = time.time() - t0
         cost_hi = (job_stats["in_tokens"] * 3.0 + job_stats["out_tokens"] * 15.0) / 1_000_000

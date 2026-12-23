@@ -26,7 +26,7 @@ RUN playwright install --with-deps chromium && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 # App code — copied last so changes don't bust the previous layers.
-COPY scrap.py api.py serper.py ./
+COPY scrap.py api.py serper.py imagecheck.py ./
 
 EXPOSE 8000
 

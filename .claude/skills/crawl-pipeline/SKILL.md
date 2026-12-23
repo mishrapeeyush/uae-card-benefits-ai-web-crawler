@@ -1,6 +1,6 @@
 ---
 name: crawl-pipeline
-description: Use when working on how a scrape runs end to end: run_scrape, Stage 1 crawl and router classification, Stage 2 hydration and output.json, Stage 3 hand-off to Serper, per-job ContextVars, stats and cost estimate, the CLI, or the files a job writes.
+description: Use when working on how a scrape runs end to end: run_scrape, Stage 1 crawl and router classification, Stage 2 hydration and output.json, Stage 3 (image check + Serper geo in parallel), per-job ContextVars, stats and cost estimate, the CLI, or the files a job writes.
 ---
 
 # Crawl pipeline (`scrap.py`)
@@ -34,11 +34,11 @@ jobs in one process get separate files, logs and stats. Shared across jobs: the 
   `hydration_opts` is set, and streams into `output.json` as a hand-written array: `[` in `Hydrator.__init__`, `]` after `run()`.
   The constructor truncates the file, so a `--skip-crawl` rerun overwrites the previous output.
 
-## Stage 3: Serper
+## Stage 3: image check + Serper geo (parallel)
 
-Called from `run_scrape` only when `enrich_serper` and `hydration_opts` are set and a key exists (request `serper_api_key`, else
-`SERPER_API_KEY`). It rewrites `output.json` with the enriched records. Detail in `serper-enrichment`. The CLI passes no
-`hydration_opts`, so the CLI emits raw records and never runs Serper (`--no-enrich` has no effect).
+When `hydration_opts` is set, `run_scrape` gathers `imagecheck.validate_records` (always; see `image-check`) and, when `enrich_serper` is set and a key exists (request `serper_api_key`, else
+`SERPER_API_KEY`), `serper.enrich_records` (geo only; `serper-enrichment`), then rewrites `output.json` once. The CLI passes no
+`hydration_opts`, so the CLI emits raw records and never runs Stage 3 (`--no-enrich` has no effect).
 
 ## Result
 
