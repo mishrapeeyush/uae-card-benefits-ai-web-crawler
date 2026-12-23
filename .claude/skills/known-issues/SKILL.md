@@ -87,7 +87,7 @@ Stage 2 repeats it (`:2664`). Stage 1 only needs links. Fix: a light mode for St
 `dropbox.com`, `wix.com` and `premedium.com` returned blocked (via the entries `x.com` and `medium.com`). Fix: drop the bare `endswith(bad)` clause and keep
 `host == bad or host.endswith("." + bad)`.
 
-**13. Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:54-`) uses substring in either direction: merchant `Emirates`
+**13. Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:54-73`) uses substring in either direction: merchant `Emirates`
 on `emiratesnbd.com`, `Noon` on `noonbank.com` and `Etihad` on `etihadcard.com` returned True (skipped, so no geo or image). Fix: require normalized
 equality or a whole-word match.
 
