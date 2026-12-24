@@ -127,6 +127,8 @@ way, and a `--skip-crawl` rerun truncates the file at construction. Fix: JSONL, 
 
 **27. FIXED (2026-12-24, branch `perf-faster-paging`) "Next" clicked a page number and skipped pages. Reproduced (adcb.com/offers, Dining).** `[class*='pagination'] [class*='next']` matched `ant-pagination-item-before-jump-next`, so the first click went from page 1 to 3; the numbered sweep recovered page 2 at the cost of re-walking all 77 pages. After the fix pages 1-6 came in order.
 
+**28. FIXED (2026-12-24, branch `perf-generic-speedup`) Offers never reached the LLM on some layouts. Reproduced (pure function).** `build_page_snapshot` took the first `<article>` when there was no `<main>`, and removed every `header`/`footer`/`aside`: synthetic pages lost 2 of 3 or 3 of 3 offers. First pages of six bank seeds (DIB timed out) had no missing offer lines with either version.
+
 ## Low
 
 18. FIXED (2026-12-23): `validate.py` deleted (dead: not imported, not in Dockerfile or compose).

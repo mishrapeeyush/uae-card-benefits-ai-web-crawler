@@ -181,7 +181,7 @@ CONFIG = {
     "max_accordion_clicks": 25,
 
     "max_pagination_pages":        1000,
-    "pagination_delay_ms":         800,
+    "pagination_delay_ms":         200,
     "pagination_content_timeout":  6000,   # settle_after_pagination budget
     "pagination_settle_interval":  400,    # poll period for hash-stable check
     "pagination_stable_polls":     2,      # N consecutive identical hashes = stable
@@ -2750,8 +2750,13 @@ def extract_links_with_context(soup, base_url):
 
 def build_page_snapshot(soup, url):
     title = clean_text(soup.title.get_text()) if soup.title else ""
-    for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "aside"]):
+    for tag in soup(["script", "style", "noscript", "nav"]):
         tag.decompose()
+    # Offer cards use <header>/<footer> for their title and validity, so only
+    # ones that are site chrome (mostly links) are dropped.
+    for tag in soup(["header", "footer"]):
+        if not tag.decomposed and len(tag.find_all("a", href=True)) >= 5:
+            tag.decompose()
 
     headings = []
     for lvl in ("h1", "h2", "h3", "h4"):
@@ -2760,8 +2765,9 @@ def build_page_snapshot(soup, url):
             if t and len(t) < 300:
                 headings.append({"level": lvl, "text": t})
 
-    main = soup.find("main") or soup.find("article") or soup.body or soup
-    text = clean_text(main.get_text(separator=" ")) if main else ""
+    # The whole body: offers sit outside <main>, in <aside>, or one per <article>.
+    body = soup.body or soup
+    text = clean_text(body.get_text(separator=" "))
 
     images = []
     BAD = {"logo", "icon", "sprite", "pixel", "track", "blank", "spacer"}
