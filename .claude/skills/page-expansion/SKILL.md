@@ -49,14 +49,14 @@ and diff the offer-like lines. The exhaustive run shares change detection and co
 
 ## Page snapshot (`build_page_snapshot`)
 
-Removes script/style/noscript/header/footer/nav/aside, then takes text from `main`, else `article`, else `body`, capped at `snapshot_text_cap` (500,000 chars; sent to the LLM in 50,000-char chunks, see `extraction-card-attribution`).
+Removes script/style/noscript/nav, plus `header`/`footer` only when they hold 5 or more links (site chrome; card headers and footers carry titles and validity). Takes the whole `body` text (not `main`/first `article`, `known-issues` 28), capped at `snapshot_text_cap` (500,000 chars; sent to the LLM in 50,000-char chunks, see `extraction-card-attribution`).
 Also collects up to 15 headings per level h1-h4, 20 non-logo images and 20 CTA links ("shop now", "redeem", "view details", ...); the extractor prompt
 uses the first 30 headings, 20 images and 20 CTA links.
 
 ## Gotchas
 
-- A click can navigate the tab away (observed with a `More` button that runs `location.href`; `known-issues` 15). Only the "+" JS path checks `page.url`
-  and goes back. Add that check to any new click strategy.
+- A click can navigate the tab away (observed with a `More` button that runs `location.href`; `known-issues` 15). The load-more CSS pass goes back when the
+  path changes and skips that label afterwards; the "+" JS path checks `page.url`; accordion clicks do not check. Add that check to any new click strategy.
 - The function expects the caller to have navigated already (the workers `goto` first); it reads `page.content()` as snapshot 1.
 - After URL paging stops on a duplicate page, the tab is left on the last candidate URL (observed: `...?page=2` with 1 snapshot returned).
 - The browser JS lives in Python strings (`PLUS_BUTTON_JS`, `CHECKBOX_FILTERS_JS`, `CHECKBOX_TOGGLE_JS`, `_DISCOVER_FILTERS_JS`, `_PAGER_CONTAINER_JS`

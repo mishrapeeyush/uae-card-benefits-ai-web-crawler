@@ -58,7 +58,7 @@ deleted, or write only if the dir still exists.
 uses of `headless` and `max_pagination_pages` read `CONFIG`); the former `pass` stubs for `max_pagination` in `api.py` and `scrap.py` were removed 2026-12-23. A stubbed run received `headless=True`. Do not fix by
 mutating global `CONFIG` per job.
 
-**7. Dedup collapses distinct offers. Reproduced.** `record_hash` (`:745`) is card|merchant|title|value. Same merchant, title and value with different
+**7. FIXED (2026-12-24) for location and end date (now in the key); offers differing only in terms still merge. Dedup collapses distinct offers. Reproduced.** `record_hash` (`:745`) is card|merchant|title|value. Same merchant, title and value with different
 location and terms (Dubai Mon-Thu vs Abu Dhabi Fri-Sun) produced an identical hash, so the second is dropped. Fix: include location and a
 terms/description digest.
 
@@ -107,7 +107,7 @@ Probe (before the image removal): with every request raising a 401, `enrich_reco
 failure was logged and the failed call counted as an API call. By code: the `None` is cached for that merchant for the rest of the job. Fix: count and log
 non-200s; stop after repeated auth or quota errors.
 
-**15. Click strategies can navigate the tab away; paging leaves the tab on a different URL. Reproduced (real browser).**
+**15. Click strategies can navigate the tab away; paging leaves the tab on a different URL. Reproduced (real browser).** FIXED (2026-12-24) for load-more buttons: a click that changes the path goes back and that label is not clicked again (local page: 0 of 6 offers before, 6 of 6 after). Accordion and paging cases below are still open.
 - Load-more selectors include `button:has-text('More')` (`:882`); accordion selectors include `[aria-expanded='false']`, `button:has-text('Terms')` and `summary`
   (`:859-875`). Only the JS "+" path checks for navigation and goes back (`:1317-1327`). Probe: a page whose `More` button runs `location.href='/other'`: after
   `expand_initial` the tab URL was `/other` and the captured HTML was the other page, which the caller would record under the original URL.
@@ -126,6 +126,8 @@ way, and a `--skip-crawl` rerun truncates the file at construction. Fix: JSONL, 
 **26. FIXED (2026-12-24, branch `perf-faster-paging`) "All cards" labels were dropped by the card filter. Reproduced (pure function).** `_card_matches_filter("All ADCB credit cards", "ADCB TouchPoints Platinum")` returned False. Open: still False when the request name lacks the bank, and for network labels (`All Visa cards`). Whether the real model returns such labels is not verified.
 
 **27. FIXED (2026-12-24, branch `perf-faster-paging`) "Next" clicked a page number and skipped pages. Reproduced (adcb.com/offers, Dining).** `[class*='pagination'] [class*='next']` matched `ant-pagination-item-before-jump-next`, so the first click went from page 1 to 3; the numbered sweep recovered page 2 at the cost of re-walking all 77 pages. After the fix pages 1-6 came in order.
+
+**28. FIXED (2026-12-24, branch `perf-generic-speedup`) Offers never reached the LLM on some layouts. Reproduced (pure function).** `build_page_snapshot` took the first `<article>` when there was no `<main>`, and removed every `header`/`footer`/`aside`: synthetic pages lost 2 of 3 or 3 of 3 offers. First pages of six bank seeds (DIB timed out) had no missing offer lines with either version.
 
 ## Low
 

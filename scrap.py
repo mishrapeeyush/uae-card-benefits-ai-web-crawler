@@ -181,7 +181,7 @@ CONFIG = {
     "max_accordion_clicks": 25,
 
     "max_pagination_pages":        1000,
-    "pagination_delay_ms":         800,
+    "pagination_delay_ms":         200,
     "pagination_content_timeout":  6000,   # settle_after_pagination budget
     "pagination_settle_interval":  400,    # poll period for hash-stable check
     "pagination_stable_polls":     2,      # N consecutive identical hashes = stable
@@ -888,6 +888,8 @@ def record_hash(rec):
         (rec.get("merchant_name") or "").strip().lower(),
         (rec.get("title") or "").strip().lower(),
         (rec.get("value") or "").strip().lower(),
+        str(rec.get("location") or "").strip().lower(),
+        str(rec.get("valid_until") or ""),
     ])
     return hashlib.md5(key.encode("utf-8")).hexdigest()
 
@@ -1435,12 +1437,17 @@ async def click_load_more_until_settled(page, log_fn=log):
 
     total_clicks = 0
     no_growth = 0
+    left_page = set()      # labels of "More" controls that were really links away
+    home = urlparse(page.url).path
 
     for it in range(max_iter):
         clicked = 0
+        went_back = False
 
         # CSS-selector pass.
         for sel in LOAD_MORE_SELECTORS:
+            if went_back:
+                break
             try:
                 btns = await page.query_selector_all(sel)
             except Exception:
@@ -1448,8 +1455,20 @@ async def click_load_more_until_settled(page, log_fn=log):
             for btn in btns:
                 try:
                     if await btn.is_visible():
+                        label = (await btn.inner_text()).strip()
+                        if label in left_page:
+                            continue
                         await btn.scroll_into_view_if_needed(timeout=500)
                         await btn.click(timeout=1500)
+                        await page.wait_for_timeout(300)
+                        if urlparse(page.url).path != home:
+                            log_fn(f"  ↩ '{label[:30]}' left the page — going back")
+                            left_page.add(label)
+                            went_back = True
+                            await page.go_back(wait_until="domcontentloaded",
+                                               timeout=CONFIG["page_timeout"])
+                            await _wait_rendered(page)
+                            break
                         clicked += 1
                 except Exception:
                     pass
@@ -1471,6 +1490,8 @@ async def click_load_more_until_settled(page, log_fn=log):
         except Exception:
             pass
 
+        if went_back:
+            continue
         if clicked == 0:
             break
         total_clicks += clicked
@@ -2750,8 +2771,13 @@ def extract_links_with_context(soup, base_url):
 
 def build_page_snapshot(soup, url):
     title = clean_text(soup.title.get_text()) if soup.title else ""
-    for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "aside"]):
+    for tag in soup(["script", "style", "noscript", "nav"]):
         tag.decompose()
+    # Offer cards use <header>/<footer> for their title and validity, so only
+    # ones that are site chrome (mostly links) are dropped.
+    for tag in soup(["header", "footer"]):
+        if not tag.decomposed and len(tag.find_all("a", href=True)) >= 5:
+            tag.decompose()
 
     headings = []
     for lvl in ("h1", "h2", "h3", "h4"):
@@ -2760,8 +2786,9 @@ def build_page_snapshot(soup, url):
             if t and len(t) < 300:
                 headings.append({"level": lvl, "text": t})
 
-    main = soup.find("main") or soup.find("article") or soup.body or soup
-    text = clean_text(main.get_text(separator=" ")) if main else ""
+    # The whole body: offers sit outside <main>, in <aside>, or one per <article>.
+    body = soup.body or soup
+    text = clean_text(body.get_text(separator=" "))
 
     images = []
     BAD = {"logo", "icon", "sprite", "pixel", "track", "blank", "spacer"}
