@@ -67,7 +67,8 @@ source hostname, else `"Unknown"`.
    (`_card_matches_filter`) compares word sets, ignoring "credit card", "the", "by", "and" and word order; one name's words must all be inside the other's
    (`Solitaire` ~ `Mashreq Solitaire Credit Card`, `Visa Infinite` ~ `Infinite Visa`; `Emirates NBD Platinum` !~ `Emirates NBD Visa Infinite`). "All"/"any" are ignored, so `All ADCB credit cards` covers `ADCB TouchPoints Platinum`
    (`All ADCB Gold cards` does not). Still dropped: the same label when the request name lacks the bank (`Platinum`), and network-wide ones (`All Visa cards`). Deals naming
-   no card are kept and fanned out to the request card. The router also gets the target card and marks other cards' own pages IGNORE (`llm_classify_urls`).
+   no card are kept and fanned out to the request card. The extractor's filter block also keeps offers for everyone, all customers or a whole card
+   network (2026-12-24, `known-issues` 31), but the model decides, so this is not guaranteed. The router also gets the target card and marks other cards' own pages IGNORE (`llm_classify_urls`).
    Multi-card seeds without a filter keep the old behaviour (`known-issues` 2).
 4. `program_name` and `tier` add a loyalty block with a broad definition of "benefit" (experiences, redemptions, tier perks, earn
    accelerators) and, for a tier, an inclusive lower-tier rule. Tier filtering is done only by the model; Python never re-checks it.

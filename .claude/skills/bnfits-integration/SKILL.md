@@ -29,8 +29,13 @@ from its code (HEAD `39d634e`), not run in production. Re-check before relying o
   `others` 59%; locations: 47% region only, 29% online/worldwide, 23% venue or area; app dedup leaves few exact repeats (114 rows).
 - Category: `bestCategory` (`dedup_helpers.go`) re-guesses every `others` by substring ("spa" in "Workspace", "miles" in "Smiles"); aliases map
   `shopping` to food, `travel` to flights, `lifestyle` to fashion.
-- Dedup: merges same merchant+title across branches, merges on a shared image, keeps the first row's coordinates with the longer location text,
-  and resets `valid_until` to 0 if either row has none.
+- Dedup, `main`: merges same merchant+title across branches, merges on a shared image, keeps the longer location text even when it is the broad one,
+  and resets `valid_until` to 0 if either row has none (the last one is unchanged on the branch).
+- Dedup, branch `keep-branch-offers` (2026-12-24, probed, check its merge state): `differentBranches` keeps records apart at every merge point
+  (exact passes, both similarity predicates, LLM clusters) when both name a place and the names differ, the emirates differ or the pins are over 1 km
+  apart; broad ("UAE", "Online") rows still merge into a venue; image-URL merging and the cross-row image strip/share steps are removed. Rows
+  already merged in the database only come back with a re-scrape. `scripts/fetch_card_benefits.go` there has its own copy of the old rules
+  (no branch check, still merges on a shared image), and a configured `dedupBenefitsClusterPrompt` replaces the default prompt, leaving only the code guard. The same refine runs after the worker combines card, loyalty and network results.
 
 ## Image handling there (`logic/benefits/image_*.go`)
 - Refine order for a missing image: Serper image candidates (LLM-planned queries) -> Clearbit brand logo -> Wikipedia thumbnail -> Google favicon. It never

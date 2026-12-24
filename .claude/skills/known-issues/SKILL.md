@@ -138,9 +138,11 @@ with no branch named get no pin; consumer-side problems in `bnfits-integration`.
 pages).** See `extraction-card-attribution`. Still not guaranteed: one run in ten found 10 of 12. Router and other model calls are just as
 variable and were not measured.
 
-**31. OPEN. Card filter can drop an offer for everyone. Reproduced (real model, synthetic page, 2026-12-24, same on `main`).** A page listing
-several cards, then "Offers for everyone: 10% off at Costa Coffee": with `card_filter` set the model left that offer out in 5 of 5 runs, while
-keeping the issuer's "all Visa cards" offer. The filter block is in `_extract_once`.
+**31. FIXED (2026-12-24, branch `card-filter-everyone`) Card filter dropped an offer for everyone. Reproduced (real model, synthetic page).** The
+filter block in `_extract_once` only named offers universal to "all of this issuer's cards", so "Offers for everyone: 10% off at Costa Coffee" was
+left out: kept in 9 of 16 runs on the old prompt, 16 of 16 on the new one. The new wording also covers all-customer and network-wide (Visa,
+Mastercard) offers; another card's, Business Banking and co-brand-only offers were excluded in all 16. The "all Visa cards" offer was kept in 13 of
+16 new runs (2 old-wording iterations included), so it is still not guaranteed. Not verified on a real site.
 
 ## Low
 

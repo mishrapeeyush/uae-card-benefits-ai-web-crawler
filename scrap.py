@@ -707,9 +707,13 @@ STRICT CARD FILTER — return ONLY deals for: "{card_filter}"
   • Include a deal if the page text, badge, section heading, or surrounding
     visual context ties it to "{card_filter}" (exact name or a clearly
     abbreviated/qualified form of it, e.g. 'Solitaire' ⇄ 'Mashreq Solitaire').
-  • Include a deal if it is universal to ALL of this issuer's cards (no
-    card-specific gating on the page) — in that case set card_name = "{card_filter}".
-  • SKIP every deal that the page ties to a DIFFERENT specific card.
+  • Include a deal that needs no particular card: open to ALL of this issuer's
+    cards, to all customers, to everyone or the public, or listed with no card
+    condition, even under its own section or heading, or open to a whole card
+    network (Visa, Mastercard) unless the page shows "{card_filter}" is on
+    another one. "{card_filter}" holders get it too — set card_name = "{card_filter}".
+  • SKIP a deal only when the page limits it to cards or customers that do not
+    include "{card_filter}".
   • If unsure, prefer to INCLUDE rather than drop. Python will re-filter.
 """
 
