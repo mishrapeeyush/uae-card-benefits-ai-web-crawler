@@ -138,6 +138,10 @@ with no branch named get no pin; consumer-side problems in `bnfits-integration`.
 pages).** See `extraction-card-attribution`. Still not guaranteed: one run in ten found 10 of 12. Router and other model calls are just as
 variable and were not measured.
 
+**31. OPEN. Card filter can drop an offer for everyone. Reproduced (real model, synthetic page, 2026-12-24, same on `main`).** A page listing
+several cards, then "Offers for everyone: 10% off at Costa Coffee": with `card_filter` set the model left that offer out in 5 of 5 runs, while
+keeping the issuer's "all Visa cards" offer. The filter block is in `_extract_once`.
+
 ## Low
 
 18. FIXED (2026-12-23): `validate.py` deleted (dead: not imported, not in Dockerfile or compose).
