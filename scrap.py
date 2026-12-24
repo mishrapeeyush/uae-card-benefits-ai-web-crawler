@@ -377,14 +377,16 @@ Fields:
                   card whose visual section contains this benefit. Leave
                   "" if truly unknown.
 - title:          max 8 words, user-facing headline
-- merchant_name:  name of the merchant/brand offering the benefit.
-                  ALWAYS REQUIRED — never leave empty. If the page is a
-                  generic listing without an explicit merchant, infer the
-                  merchant from the title (e.g. title "Dine at Carluccio's"
-                  → merchant_name "Carluccio's"). If the benefit is the
-                  bank/program itself (e.g. "Refer a friend" or "Welcome
-                  bonus"), use the bank/program name (e.g. "Mashreq",
-                  "U by Emaar"). Never return "".
+- merchant_name:  the business, government department, school or other
+                  payee where the benefit is used. ALWAYS REQUIRED —
+                  never leave empty. An offer page usually names it in a
+                  heading or on its own line above the offer (e.g. "Home
+                  Style", then "0% Easy Payment Plans ..." → "Home Style");
+                  "Dine at Carluccio's" → "Carluccio's". The bank or program
+                  that runs the website is NOT the merchant just because it
+                  runs the site or finances the plan: use its name only when
+                  no other business is named and the benefit is its own
+                  (e.g. "Refer a friend", "Welcome bonus"). Never return "".
 - benefit_type:   ONE of: discount | cashback | points | miles | lounge_access |
                           complimentary | insurance | fee_waiver | installment | other
 - category:       ONE of: flights | hotels | food | fuel | fashion | others.

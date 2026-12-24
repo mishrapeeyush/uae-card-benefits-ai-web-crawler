@@ -26,6 +26,14 @@ once more when fewer records than counted (or none on text with offer signs) com
 same pages: 10-13 of 12, another 12-offer page 12 every time; 33 calls against 30. Re-measure with repeated runs before changing the prompt.
 `grok-4-1-fast-reasoning` is served by `grok-4.3`.
 
+## Full crawl and merchant naming (2026-12-24, real model)
+
+Mashreq NEO offers, one card, `max_iterations=1`, `main` against this change: 473 vs 1,232 records, 222 vs 229 merchants, location filled 473 vs
+1,124 of them, 1,671 s vs 1,864 s, 540 vs 547 extractor calls. The growth is one record per listed branch (one chain had 148). That run showed
+offer pages being named after the bank ("Mashreq") instead of the merchant on their first line, on `main` too, which collapses different
+merchants' identical plans. The `merchant_name` instruction now says so: 15 of 15 reads of the three failing pages correct (the crawl was not
+rerun after that edit).
+
 ## Schema
 
 `EMPTY_RECORD` is the allow-list: any other key in the model's output is dropped silently. A new LLM-visible field goes into both
