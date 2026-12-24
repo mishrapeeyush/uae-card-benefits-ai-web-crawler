@@ -55,8 +55,8 @@ uses the first 30 headings, 20 images and 20 CTA links.
 
 ## Gotchas
 
-- A click can navigate the tab away (observed with a `More` button that runs `location.href`; `known-issues` 15). Only the "+" JS path checks `page.url`
-  and goes back. Add that check to any new click strategy.
+- A click can navigate the tab away (observed with a `More` button that runs `location.href`; `known-issues` 15). The load-more CSS pass goes back when the
+  path changes and skips that label afterwards; the "+" JS path checks `page.url`; accordion clicks do not check. Add that check to any new click strategy.
 - The function expects the caller to have navigated already (the workers `goto` first); it reads `page.content()` as snapshot 1.
 - After URL paging stops on a duplicate page, the tab is left on the last candidate URL (observed: `...?page=2` with 1 snapshot returned).
 - The browser JS lives in Python strings (`PLUS_BUTTON_JS`, `CHECKBOX_FILTERS_JS`, `CHECKBOX_TOGGLE_JS`, `_DISCOVER_FILTERS_JS`, `_PAGER_CONTAINER_JS`

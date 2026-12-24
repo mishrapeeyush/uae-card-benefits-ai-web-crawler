@@ -34,7 +34,7 @@ jobs in one process get separate files, logs and stats. Shared across jobs: the 
   enumeration. Then one `extract_with_llm` call per page snapshot (see `extraction-card-attribution`), concurrent behind `_extract_sem`.
   JSON API responses intercepted while the page loads (URL contains a deal/offer/promo-style keyword, max 20) are shared by every
   snapshot of that URL.
-- `append_records` dedups on `record_hash` (md5 of card|merchant|title|value, lowercased), maps with `_hydrate_one` when
+- `append_records` dedups on `record_hash` (md5 of card|merchant|title|value|location|valid_until, lowercased), maps with `_hydrate_one` when
   `hydration_opts` is set, and streams into `output.json` as a hand-written array: `[` in `Hydrator.__init__`, `]` after `run()`.
   The constructor truncates the file, so a `--skip-crawl` rerun overwrites the previous output.
 

@@ -888,6 +888,8 @@ def record_hash(rec):
         (rec.get("merchant_name") or "").strip().lower(),
         (rec.get("title") or "").strip().lower(),
         (rec.get("value") or "").strip().lower(),
+        str(rec.get("location") or "").strip().lower(),
+        str(rec.get("valid_until") or ""),
     ])
     return hashlib.md5(key.encode("utf-8")).hexdigest()
 
@@ -1435,12 +1437,17 @@ async def click_load_more_until_settled(page, log_fn=log):
 
     total_clicks = 0
     no_growth = 0
+    left_page = set()      # labels of "More" controls that were really links away
+    home = urlparse(page.url).path
 
     for it in range(max_iter):
         clicked = 0
+        went_back = False
 
         # CSS-selector pass.
         for sel in LOAD_MORE_SELECTORS:
+            if went_back:
+                break
             try:
                 btns = await page.query_selector_all(sel)
             except Exception:
@@ -1448,8 +1455,20 @@ async def click_load_more_until_settled(page, log_fn=log):
             for btn in btns:
                 try:
                     if await btn.is_visible():
+                        label = (await btn.inner_text()).strip()
+                        if label in left_page:
+                            continue
                         await btn.scroll_into_view_if_needed(timeout=500)
                         await btn.click(timeout=1500)
+                        await page.wait_for_timeout(300)
+                        if urlparse(page.url).path != home:
+                            log_fn(f"  ↩ '{label[:30]}' left the page — going back")
+                            left_page.add(label)
+                            went_back = True
+                            await page.go_back(wait_until="domcontentloaded",
+                                               timeout=CONFIG["page_timeout"])
+                            await _wait_rendered(page)
+                            break
                         clicked += 1
                 except Exception:
                     pass
@@ -1471,6 +1490,8 @@ async def click_load_more_until_settled(page, log_fn=log):
         except Exception:
             pass
 
+        if went_back:
+            continue
         if clicked == 0:
             break
         total_clicks += clicked
