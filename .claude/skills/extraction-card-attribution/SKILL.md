@@ -18,13 +18,43 @@ description: Use when changing the LLM prompts, SCHEMA_DESC or EMPTY_RECORD, car
   API data goes to the first chunk only. Overlap duplicates are removed later by `record_hash`.
 - Model for router and extractor: `grok-4-1-fast-reasoning` through the OpenAI client at `https://api.x.ai/v1`.
 
+## Completeness (measured 2026-12-24, real model)
+
+The model answers the same page differently each call, sometimes with `{"records": []}`. On a saved 12-offer page `main` returned 0 to 10 offers
+over 10 runs. Now: `build_page_snapshot` keeps one line per block, the prompt asks for `offer_count` then every offer, and `_extract_once` asks
+once more when fewer records than counted (or none on text with offer signs) come back, adding only what is new (`_add_missed`). Result on the
+same pages: 10-13 of 12, another 12-offer page 12 every time; 33 calls against 30. Re-measure with repeated runs before changing the prompt.
+`grok-4-1-fast-reasoning` is served by `grok-4.3`.
+
+## Full crawl and merchant naming (2026-12-24, real model)
+
+Mashreq NEO offers, one card, `max_iterations=1`, `main` against this change: 473 vs 1,232 records, 222 vs 229 merchants, location filled 473 vs
+1,124 of them, 1,671 s vs 1,864 s, 540 vs 547 extractor calls. The growth is one record per listed branch (one chain had 148). That run showed
+offer pages being named after the bank ("Mashreq") instead of the merchant on their first line, on `main` too, which collapses different
+merchants' identical plans. The `merchant_name` instruction now says so: 15 of 15 reads of the three failing pages correct (the crawl was not
+rerun after that edit).
+
 ## Schema
 
 `EMPTY_RECORD` is the allow-list: any other key in the model's output is dropped silently. A new LLM-visible field goes into both
 `SCHEMA_DESC` and `EMPTY_RECORD`. `valid_from`/`valid_until` are date strings from the model, converted by `_parse_date_to_ms` to UTC epoch ms
-(day-first formats are tried before month-first, so `01/02/2026` is 1 Feb); unparseable gives 0. The page value wins over the request-level
+(day-first formats are tried before month-first, so `01/02/2026` is 1 Feb). It strips ordinals and lead-ins ("valid till"), accepts
+`Sept`, 2-digit years and month-only dates; `end=True` (valid_until) is 23:59:59 and month-only means the last day. Years outside 2000-2100 and
+ranges give 0; a start after the end blanks both. Parsed values are ms internally; `_hydrate_one` outputs **seconds** (`_to_seconds`), which is what production stores (checked 2026-12-24: all 13,953 stored `valid_until` are seconds). The page value wins over the request-level
 fallback in `_hydrate_one`. `_derive_merchant`: `merchant_name`, else the title minus offer-style leaders ("Dine at X" gives X), else the
 source hostname, else `"Unknown"`.
+
+## Category, location, coordinates
+
+- The six categories are defined in `SCHEMA_DESC` (by what the merchant sells; `others` unless one clearly fits). `_normalize_category` maps only
+  unambiguous synonyms; anything else becomes `others`. Rules follow the old `fixcategories` script (miles and flight insurance = flights).
+- `location` is asked as the most specific place the page states; `""` if none, `; ` between venues.
+- `_split_venues` turns each named venue into its own record (rules taken from bnfits `fetch_card_benefits.go` `expandLocations` and
+  `hydrate_benefit_locations.go`): emirates or "online" are never split, and a chain with no venue named stays one record with no pin. The bnfits
+  dedup currently re-merges same title+type across branches, so the app needs a change to keep them.
+- `build_page_snapshot` returns `map_links` (map URLs and embeds, `data-lat`, JSON-LD geo, max 30) and the prompt lists them. Coordinates from
+  the model survive only if both appear, with 3+ decimals and next to each other, in the prompt (`_coords_in_source`; a UAE lat/lon swap is undone).
+- Not verified: how much the new prompt improves category or location on real pages (needs a live LLM run).
 
 ## Card attribution
 
@@ -46,6 +76,6 @@ source hostname, else `"Unknown"`.
 ## Hydration shape (`_hydrate_one`)
 
 `card_id, title, merchant, merchant_image_url, benefit_type, category, value, bank_id, location, source_url, benefits_url, description, terms,
-scrape_type, benefit_latitude, benefit_longitude, valid_from, valid_until, created_at, updated_at` (epoch ms). Names mirror the Go BSON tags
+scrape_type, benefit_latitude, benefit_longitude, valid_from, valid_until, created_at, updated_at` (dates in epoch seconds, timestamps ms). Names mirror the Go BSON tags
 of the `Benefits` struct (per the `_test_api.py` docstring; the struct itself is not in this repo), and `test_hydrate_to_benefits` pins them. `card_name`,
 `needs_geocoding`, `is_chain` and `merchant_name` are not in the hydrated output.
