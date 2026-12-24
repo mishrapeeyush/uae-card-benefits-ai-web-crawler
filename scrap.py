@@ -188,8 +188,10 @@ CONFIG = {
 
     "enable_filter_enum":          True,   # iterate filter chips/tabs per page
     "max_filter_chips":            60,     # hard cap on chips clicked per page
+    "filter_stop_after":           3,      # end a filter group after this many clicks in a row that add nothing
     "filter_parallel_tabs":        3,      # filter chips per page run in this many fresh tabs at once
     "filter_tabs_total":           6,      # ...and at most this many such tabs process-wide
+    "render_timeout":              12000,  # _wait_rendered: max wait for loaders to clear and text to settle
     "page_expand_budget_s":        240,    # per page: filter/checkbox sweeps stop starting new clicks after this
     "max_numbered_sweep":          1000,   # iteration cap for elided-pager walk
 
@@ -915,7 +917,7 @@ def structural_fingerprint(html: str) -> str:
                     chunks.append(t)
         if not chunks:
             chunks = [soup.get_text(separator=" ", strip=True)[:8000]]
-        blob = "\n".join(chunks[:300])
+        blob = "\n".join(chunks)
         return hashlib.md5(blob.encode("utf-8", errors="replace")).hexdigest()
     except Exception:
         return hashlib.md5(html[:4000].encode("utf-8", errors="replace")).hexdigest()
@@ -1333,6 +1335,8 @@ CHECKBOX_FILTERS_JS = r"""
   const allBoxes = Array.from(document.querySelectorAll(
     'input[type="checkbox"], [role="checkbox"]'
   )).filter(cb => {
+    // Cookie dialogs and site chrome hold toggles that filter nothing.
+    if (cb.closest('header, footer, nav, dialog, [role=dialog], [role=alertdialog], [aria-modal=true], [role=banner], [role=contentinfo]')) return false;
     const r = cb.getBoundingClientRect();
     if (r.width < 4 || r.height < 4) {
       // hidden native checkbox styled via a sibling — still visible if its
@@ -1870,6 +1874,14 @@ async def _paginate_by_url(page, start_url, start_html, start_fp, log_fn):
     return pages
 
 
+async def _click_and_wait(page, click):
+    with _Requests(page) as requests:
+        if not await click(page):
+            return False
+        await requests.wait()
+    return True
+
+
 async def _paginate_by_click(page, start_url, start_html, start_fp, log_fn):
     """
     Click-based pagination. We try three click sub-strategies per iteration:
@@ -1907,7 +1919,7 @@ async def _paginate_by_click(page, start_url, start_html, start_fp, log_fn):
 
         # Sub-strategy 2: next arrow
         if not advanced:
-            if await _click_next_page_arrow(page):
+            if await _click_and_wait(page, _click_next_page_arrow):
                 html, fp, changed = await settle_after_pagination(page, cur_fp, log_fn)
                 if changed and fp not in seen_fps:
                     seen_fps.add(fp)
@@ -1920,7 +1932,7 @@ async def _paginate_by_click(page, start_url, start_html, start_fp, log_fn):
 
         # Sub-strategy 3: numbered page
         if not advanced:
-            if await _click_numbered_page(page):
+            if await _click_and_wait(page, _click_numbered_page):
                 html, fp, changed = await settle_after_pagination(page, cur_fp, log_fn)
                 if changed and fp not in seen_fps:
                     seen_fps.add(fp)
@@ -2017,11 +2029,12 @@ async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
     cap = CONFIG["max_numbered_sweep"]
     cur_fp = start_fp
     visited_nums = set()
-    failed_nums = set()
+    tries = defaultdict(int)     # a slow page can need more than one click
     iterations = 0
 
     while iterations < cap:
         iterations += 1
+        await _wait_loaders(page)    # the pager can vanish while a page loads
         try:
             visible = await page.evaluate(list_js) or []
         except Exception:
@@ -2030,19 +2043,21 @@ async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
         next_n = next(
             (n for n in visible
              if isinstance(n, int) and n >= 2
-             and n not in visited_nums and n not in failed_nums),
+             and n not in visited_nums and tries[n] < 3),
             None,
         )
         if next_n is None:
             break
 
-        try:
-            clicked = await page.evaluate(click_js, {"n": next_n})
-        except Exception:
-            clicked = False
-        if not clicked:
-            failed_nums.add(next_n)
-            continue
+        tries[next_n] += 1
+        with _Requests(page) as requests:
+            try:
+                clicked = await page.evaluate(click_js, {"n": next_n})
+            except Exception:
+                clicked = False
+            if not clicked:
+                continue
+            await requests.wait()
 
         html, fp, changed = await settle_after_pagination(page, cur_fp, log_fn)
         if changed and fp not in seen_fps:
@@ -2052,28 +2067,28 @@ async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
             log_fn(f"  📄 (numbered-fp) page {next_n}: {page.url[:80]}")
             cur_fp = fp
             await page.wait_for_timeout(CONFIG["pagination_delay_ms"])
-        else:
-            failed_nums.add(next_n)
+        elif changed:
+            visited_nums.add(next_n)   # a view already captured
 
     return out
 
 
 # ========================= FILTER ENUMERATION =========================
 
-def _is_novel(html, seen_lines, min_new=0.10):
-    """True when at least `min_new` of this view's text lines are unseen so
-    far; the lines are then added to `seen_lines`. A filter view that only
+def _is_novel(html, seen_lines):
+    """True when this view has a text line not seen so far (site chrome
+    ignored); its lines are then added to `seen_lines`. A filter view that only
     re-lists offers already captured costs an LLM call and adds nothing."""
     try:
-        text = BeautifulSoup(html, "html.parser").get_text("\n")
+        soup = BeautifulSoup(html, "html.parser")
+        for bad in soup(["script", "style", "noscript", "nav", "header", "footer"]):
+            bad.decompose()
+        text = soup.get_text("\n")
     except Exception:
         return True
     lines = {re.sub(r"\s+", " ", l).strip().lower() for l in text.split("\n")}
-    lines = {l for l in lines if len(l) >= 20}
-    if not lines:
-        return False
-    new = lines - seen_lines
-    if len(new) / len(lines) < min_new:
+    new = {l for l in lines if len(l) >= 20} - seen_lines
+    if not new:
         return False
     seen_lines |= new
     return True
@@ -2118,7 +2133,7 @@ _DISCOVER_FILTERS_JS = r"""
   for (const parent of candidates) {
     if (seenParents.has(parent)) continue;
     // Site menus and footer link lists are navigation, not result filters.
-    if (parent.closest('header, footer, [role=banner], [role=contentinfo], [role=menubar], [role=menu]')) continue;
+    if (parent.closest('header, footer, dialog, [role=dialog], [role=alertdialog], [aria-modal=true], [role=banner], [role=contentinfo], [role=menubar], [role=menu]')) continue;
     const kids = Array.from(parent.children).filter(c =>
       ['BUTTON','A','LI','DIV','SPAN'].includes(c.tagName));
     if (kids.length < 2 || kids.length > 12) continue;
@@ -2193,15 +2208,94 @@ async def _click_filter_chip(page, group_path, label_idx):
         return False
 
 
+_VISIBLE_TEXT_JS = r"""
+() => {
+  const busy = document.querySelectorAll(
+    '[aria-busy="true"], [class*="spinning" i], [class*="spinner" i], [class*="skeleton" i]');
+  if (Array.from(busy).some(e => e.offsetParent !== null)) return -1;
+  return document.body ? document.body.innerText.length : 0;
+}
+"""
+
+
+async def _wait_rendered(page):
+    """Network idle can precede the render (client-side apps) and a spinner
+    looks settled: wait until no loader is visible and the visible text stops
+    changing, as long as `render_timeout` at most."""
+    try:
+        await page.wait_for_load_state("networkidle", timeout=CONFIG["idle_timeout"])
+    except PWTimeout:
+        pass
+    deadline = time.monotonic() + CONFIG["render_timeout"] / 1000.0
+    last, stable = None, 0
+    while time.monotonic() < deadline and stable < 3:
+        try:
+            size = await page.evaluate(_VISIBLE_TEXT_JS)
+        except Exception:
+            size = None
+        stable = stable + 1 if size == last and size and size > 0 else 0
+        last = size
+        await page.wait_for_timeout(500)
+
+
+async def _wait_loaders(page):
+    """Wait, at most `render_timeout`, until no spinner or skeleton is visible."""
+    deadline = time.monotonic() + CONFIG["render_timeout"] / 1000.0
+    while time.monotonic() < deadline:
+        try:
+            if await page.evaluate(_VISIBLE_TEXT_JS) != -1:
+                return
+        except Exception:
+            pass
+        await page.wait_for_timeout(250)
+
+
+class _Requests:
+    """Data requests a click starts. A pager highlight changes the DOM before
+    the new list arrives, so wait for those requests before reading the page."""
+
+    def __init__(self, page):
+        self.page = page
+        self.pending = set()
+
+    def _start(self, request):
+        if request.resource_type in ("xhr", "fetch"):
+            self.pending.add(request)
+
+    def _end(self, request):
+        self.pending.discard(request)
+
+    def __enter__(self):
+        self.page.on("request", self._start)
+        self.page.on("requestfinished", self._end)
+        self.page.on("requestfailed", self._end)
+        return self
+
+    def __exit__(self, *exc):
+        self.page.remove_listener("request", self._start)
+        self.page.remove_listener("requestfinished", self._end)
+        self.page.remove_listener("requestfailed", self._end)
+
+    async def wait(self):
+        """Until none is pending for 500 ms, at most `render_timeout`."""
+        deadline = time.monotonic() + CONFIG["render_timeout"] / 1000.0
+        quiet = 0
+        while quiet < 2 and time.monotonic() < deadline:
+            await self.page.wait_for_timeout(250)
+            quiet = 0 if self.pending else quiet + 1
+        await _wait_loaders(self.page)
+
+
 async def _chip_view(page, gi, li, label, group, start_url, seen_fps, seen_lines, log_fn):
     """Open start_url fresh in `page`, click one chip and collect the views it
-    reveals. Returns (views, status): status is "novel", "redundant" (a view
-    with nothing new) or "skip" (re-navigation, click or settle failed, or the
-    click changed nothing)."""
+    reveals. Returns (views, status): status is "novel", "redundant" (the
+    click changed nothing or showed nothing new) or "skip" (re-navigation or
+    the click itself failed)."""
     silent_log = lambda _m: None   # noqa: E731
     try:
         await page.goto(start_url, wait_until="domcontentloaded",
                         timeout=CONFIG["page_timeout"])
+        await _wait_rendered(page)
         await expand_initial(page, log_fn=silent_log)
         base_html = await page.content()
         base_fp = structural_fingerprint(base_html)
@@ -2209,11 +2303,14 @@ async def _chip_view(page, gi, li, label, group, start_url, seen_fps, seen_lines
         log_fn(f"  ⚠ filter re-nav failed: {e}")
         return [], "skip"
 
-    if not await _click_filter_chip(page, group["path"], li):
-        return [], "skip"
+    with _Requests(page) as requests:
+        if not await _click_filter_chip(page, group["path"], li):
+            return [], "skip"
+        await requests.wait()
+    await _wait_rendered(page)
     html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
     if not changed or fp in seen_fps:
-        return [], "skip"
+        return [], "redundant"
 
     # SPA edge case: filter chip click doesn't change URL but may reveal a
     # "+" loader under the new filtered state. Click it until the grid stops
@@ -2226,7 +2323,7 @@ async def _chip_view(page, gi, li, label, group, start_url, seen_fps, seen_lines
         except Exception:
             pass
         if fp in seen_fps:
-            return [], "skip"
+            return [], "redundant"
 
     seen_fps.add(fp)
     if not _is_novel(html, seen_lines):
@@ -2279,7 +2376,7 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn,
 
     async def run(gi, li, label, group):
         async with sem:
-            if redundant[gi] >= 3:
+            if redundant[gi] >= CONFIG["filter_stop_after"]:
                 return
             if state["tried"] >= cap:
                 state["cap"] = True
@@ -2303,6 +2400,8 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn,
                             await tab.close()
                         except Exception:
                             pass
+        if status != "novel":
+            log_fn(f"  · [{gi}.{li}] '{label[:30]}' {status}")
         if status == "novel":
             redundant[gi] = 0
             out.extend(views)
@@ -2318,8 +2417,8 @@ async def _enumerate_filter_views(page, start_url, start_fp, seen_fps, log_fn,
     if state["late"]:
         log_fn("  ⏹ filter sweep stopped: page time budget used")
     for gi, n in redundant.items():
-        if n >= 3:
-            log_fn(f"  ⏭ filter group {gi}: 3 views in a row added nothing new, rest skipped")
+        if n >= CONFIG["filter_stop_after"]:
+            log_fn(f"  ⏭ filter group {gi}: {n} clicks in a row added nothing new, rest skipped")
     return out
 
 
@@ -2338,17 +2437,95 @@ async def _toggle_checkbox(page, group_path, cb_idx):
         return False
 
 
+async def _checkbox_view(page, gi, li, label, group, start_url, seen_fps, seen_lines, log_fn):
+    """Open start_url fresh in `page`, tick ONE checkbox of `group` (every other
+    box in the group unticked, so pre-checked ones don't AND-combine) and collect
+    the views it reveals. Returns (views, status) like _chip_view."""
+    silent_log = lambda _m: None   # noqa: E731
+    heading = group.get("heading") or f"group{gi}"
+    n_labels = len(group.get("labels", []))
+    try:
+        await page.goto(start_url, wait_until="domcontentloaded",
+                        timeout=CONFIG["page_timeout"])
+        await _wait_rendered(page)
+        await expand_initial(page, log_fn=silent_log)
+        base_html = await page.content()
+        base_fp = structural_fingerprint(base_html)
+    except Exception as e:
+        log_fn(f"  ⚠ checkbox re-nav failed: {e}")
+        return [], "skip"
+
+    # Re-discover on the fresh page: the DOM may have been re-rendered.
+    fresh = await _discover_checkbox_groups(page)
+    target = next((fg for fg in fresh
+                   if fg.get("heading") == group.get("heading")
+                   and len(fg.get("labels", [])) == n_labels), None)
+    if not target:
+        return [], "skip"
+    path = target["path"]
+    cur_checked = target.get("checked_initial", [])
+
+    for i, was in enumerate(cur_checked):
+        if was and i != li:
+            await _toggle_checkbox(page, path, i)
+            await page.wait_for_timeout(150)
+    with _Requests(page) as requests:
+        if not cur_checked or not cur_checked[li]:
+            if not await _toggle_checkbox(page, path, li):
+                return [], "skip"
+        await requests.wait()
+    await _wait_rendered(page)
+
+    html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
+    if not changed or fp in seen_fps:
+        return [], "redundant"
+
+    # SPA edge case: the toggle didn't change the URL but the filtered view
+    # has its own "+" loader; exhaust it so the view isn't truncated.
+    n_extra = await click_load_more_until_settled(page, log_fn=silent_log)
+    if n_extra:
+        try:
+            html = await page.content()
+            fp = structural_fingerprint(html)
+        except Exception:
+            pass
+        if fp in seen_fps:
+            return [], "redundant"
+
+    seen_fps.add(fp)
+    if not _is_novel(html, seen_lines):
+        return [], "redundant"
+    out = [(page.url, html)]
+    log_fn(f"  ☑ checkbox [{heading}/{li}] '{label[:30]}' → new view"
+           + (f" (+{n_extra} load-more)" if n_extra else ""))
+
+    def keep(pairs):
+        for su, sh in pairs:
+            sfp = structural_fingerprint(sh)
+            if sfp not in seen_fps:
+                seen_fps.add(sfp)
+                if _is_novel(sh, seen_lines):
+                    out.append((su, sh))
+
+    sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
+    keep(sub_url[1:])
+    if len(sub_url) == 1:
+        sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
+        keep(sub_click[1:])
+        for su, sh in await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log):
+            if _is_novel(sh, seen_lines):
+                out.append((su, sh))
+    return out, "novel"
+
+
 async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_fn,
                                       deadline=None, seen_lines=None):
     """
     For sites whose filters are <input type="checkbox"> sidebars (Mashreq
-    Category sidebar — Dining / Hotel / Shopping / etc):
-      1. Re-navigate to start_url (clean state).
-      2. Uncheck any pre-selected boxes in the group (so each iteration tests
-         that ONE filter in isolation — otherwise pre-checked 'Dining' would
-         AND-combine with our pick).
-      3. Click the target checkbox, settle on a new fingerprint.
-      4. Run URL-paging under the filtered state to harvest any new pages.
+    Category sidebar — Dining / Hotel / Shopping / etc): every box runs in its
+    own fresh tab (up to `filter_parallel_tabs` at once, sharing the process-wide
+    `filter_tabs_total` limit with the chip sweep; see _checkbox_view). Returns
+    (url, html) pairs for every NEW view.
     """
     groups = await _discover_checkbox_groups(page)
     if not groups:
@@ -2356,112 +2533,66 @@ async def _enumerate_checkbox_filters(page, start_url, start_fp, seen_fps, log_f
     total = sum(len(g.get("labels", [])) for g in groups)
     log_fn(f"  ☑ checkbox filter groups: {len(groups)} ({total} boxes)")
 
-    out = []
+    if seen_lines is None:
+        seen_lines = set()
     cap = CONFIG["max_filter_chips"]
-    tried = 0
-    silent_log = lambda _m: None  # noqa: E731
-
+    sem = asyncio.Semaphore(CONFIG["filter_parallel_tabs"])
+    redundant = defaultdict(int)
+    state = {"tried": 0, "cap": False, "late": False}
+    out = []
+    # Nested containers report the same boxes as several groups.
+    queued = set()
+    jobs = []
     for gi, g in enumerate(groups):
-        heading = g.get("heading") or f"group{gi}"
-        redundant = 0
-        labels = g.get("labels", [])
-        initial_checked = g.get("checked_initial", [])
-        for li, label in enumerate(labels):
-            if redundant >= 3:
-                log_fn(f"  ⏭ checkbox group {heading}: 3 views in a row added nothing new, skipping the rest")
-                break
+        for li, label in enumerate(g.get("labels", [])):
+            key = (g.get("heading"), label)
+            # Empty labels (often an "All" toggle) are not filters.
+            if (label or "").strip() and key not in queued:
+                queued.add(key)
+                jobs.append((gi, li, label, g))
+
+    async def run(gi, li, label, group):
+        async with sem:
+            if redundant[gi] >= CONFIG["filter_stop_after"]:
+                return
+            if state["tried"] >= cap:
+                state["cap"] = True
+                return
             if deadline and time.monotonic() > deadline:
-                log_fn("  ⏹ checkbox sweep stopped: page time budget used")
-                return out
-            if tried >= cap:
-                log_fn(f"  ⏹ checkbox sweep cap reached ({cap})")
-                return out
-            tried += 1
-            # Skip empty/meaningless labels (often "All categories" toggle)
-            lbl_l = (label or "").strip().lower()
-            if not lbl_l:
-                continue
-
-            try:
-                await page.goto(start_url, wait_until="domcontentloaded",
-                                timeout=CONFIG["page_timeout"])
-                await expand_initial(page, log_fn=silent_log)
-                base_html = await page.content()
-                base_fp = structural_fingerprint(base_html)
-            except Exception as e:
-                log_fn(f"  ⚠ checkbox re-nav failed: {e}")
-                continue
-
-            # Re-discover the group on the freshly loaded page (DOM may have
-            # been re-rendered after expand_initial scrolls).
-            try:
-                fresh = await _discover_checkbox_groups(page)
-            except Exception:
-                fresh = []
-            target = next((fg for fg in fresh
-                           if fg.get("heading") == g.get("heading")
-                           and len(fg.get("labels", [])) == len(labels)), None)
-            if not target:
-                continue
-            path = target["path"]
-            cur_checked = target.get("checked_initial", [])
-
-            # Uncheck every currently-checked box in this group so we test
-            # the target filter in isolation.
-            for i, was in enumerate(cur_checked):
-                if was and i != li:
-                    await _toggle_checkbox(page, path, i)
-                    await page.wait_for_timeout(150)
-
-            # Toggle target ON (or skip if it's already the only one checked)
-            if not cur_checked or not cur_checked[li]:
-                if not await _toggle_checkbox(page, path, li):
-                    continue
-            await page.wait_for_timeout(250)
-
-            html, fp, changed = await settle_after_pagination(page, base_fp, silent_log)
-            if not changed or fp in seen_fps:
-                continue
-
-            # SPA edge case: category toggle didn't change the URL but
-            # the filtered view has its own "+" loader. Exhaust it so the
-            # 6 dining cards that turn into 80 dining cards all get
-            # captured under this checkbox snapshot.
-            n_extra = await click_load_more_until_settled(page, log_fn=silent_log)
-            if n_extra:
+                state["late"] = True
+                return
+            state["tried"] += 1
+            async with _get_chip_tab_sem():
+                tab = None
                 try:
-                    html = await page.content()
-                    fp = structural_fingerprint(html)
-                except Exception:
-                    pass
-                if fp in seen_fps:
-                    continue
+                    tab = await _new_tab(page.context)
+                    views, status = await _checkbox_view(tab, gi, li, label, group, start_url,
+                                                         seen_fps, seen_lines, log_fn)
+                except Exception as e:
+                    log_fn(f"  ⚠ checkbox [{gi}/{li}] failed: {e}")
+                    return
+                finally:
+                    if tab is not None:
+                        try:
+                            await tab.close()
+                        except Exception:
+                            pass
+        if status != "novel":
+            log_fn(f"  · [{gi}.{li}] '{label[:30]}' {status}")
+        if status == "novel":
+            redundant[gi] = 0
+            out.extend(views)
+        elif status == "redundant":
+            redundant[gi] += 1
 
-            seen_fps.add(fp)
-            if not _is_novel(html, seen_lines):
-                redundant += 1
-                continue
-            redundant = 0
-            out.append((page.url, html))
-            log_fn(f"  ☑ checkbox [{heading}/{li}] '{label[:30]}' → new view"
-                   + (f" (+{n_extra} load-more)" if n_extra else ""))
-
-            # Paginate under this checked state
-            sub_url = await _paginate_by_url(page, page.url, html, fp, silent_log)
-            for su, sh in sub_url[1:]:
-                sfp = structural_fingerprint(sh)
-                if sfp not in seen_fps:
-                    seen_fps.add(sfp)
-                    if _is_novel(sh, seen_lines):
-                        out.append((su, sh))
-            if len(sub_url) == 1:
-                sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
-                for su, sh in sub_click[1:]:
-                    sfp = structural_fingerprint(sh)
-                    if sfp not in seen_fps:
-                        seen_fps.add(sfp)
-                        if _is_novel(sh, seen_lines):
-                            out.append((su, sh))
+    await asyncio.gather(*(run(*job) for job in jobs), return_exceptions=True)
+    if state["cap"]:
+        log_fn(f"  ⏹ checkbox sweep cap reached ({cap})")
+    if state["late"]:
+        log_fn("  ⏹ checkbox sweep stopped: page time budget used")
+    for gi, n in redundant.items():
+        if n >= CONFIG["filter_stop_after"]:
+            log_fn(f"  ⏭ checkbox group {gi}: {n} clicks in a row added nothing new, rest skipped")
     return out
 
 
@@ -2488,6 +2619,7 @@ async def paginate_and_collect_html(page, start_url, log_fn=log,
     """
     deadline = time.monotonic() + CONFIG["page_expand_budget_s"]
     load_more_clicked = False
+    await _wait_rendered(page)
     try:
         load_more_clicked = await expand_initial(page, log_fn)
     except Exception as e:
@@ -2552,6 +2684,17 @@ async def paginate_and_collect_html(page, start_url, log_fn=log,
     if skip_filter_enum:
         log_fn(f"  ⏭ filter/checkbox enum skipped (LEAF page)")
     if CONFIG.get("enable_filter_enum", True) and not skip_filter_enum:
+        # The paging attempts above can leave the tab elsewhere (a guessed
+        # ?page=2, a click that navigated); filters are discovered on this tab.
+        try:
+            if (page.url != start_url
+                    or structural_fingerprint(await page.content()) != start_fp):
+                await page.goto(start_url, wait_until="domcontentloaded",
+                                timeout=CONFIG["page_timeout"])
+                await _wait_rendered(page)
+                await expand_initial(page, log_fn=lambda _m: None)
+        except Exception as e:
+            log_fn(f"  ⚠ could not return to start page: {e}")
         try:
             filter_pages = await _enumerate_filter_views(
                 page, start_url, start_fp, seen_fps, log_fn, deadline, seen_lines,
