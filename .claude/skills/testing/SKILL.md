@@ -10,10 +10,8 @@ description: Use when writing or running tests, verifying a change without a ful
 `python _test_api.py` (its own runner; pytest is not installed in `.venv`). It sets `XAI_API_KEY=test-stub` and stubs `run_scrape`; no network or browser.
 
 - T1 `test_hydrate_to_benefits` passes: pins the `_hydrate_one` field mapping.
-- T2 `test_api_contract` **fails** with `KeyError: 'card_id'`: the stub returns raw records but hydration happens inside `run_scrape`, so the
-  assertions are about the wrong layer. `.pytest_cache/lastfailed` shows the same.
-- T3 `test_parallel_isolation` is an `async def`; the file's runner calls it with `asyncio.run` after T2, so it never runs while T2 fails. Run on its own
-  (`asyncio.run(test_parallel_isolation())`) it passes.
+- T2 `test_api_contract` passes (fixed 2026-12-24): its `run_scrape` stub hydrates with the `hydration_opts` the API passes, as the real one does.
+- T3 `test_parallel_isolation` passes; the file's runner calls it with `asyncio.run` after T2.
 - No LLM or xAI spend is needed to test crawl logic: stub `scrap.llm_call` (router: answer by system prompt `navigation classifier`; extractor: parse `Offer X:` lines from the
   prompt's `Main text (from DOM):` block), serve a local site from `http.server` (a `file://` or `127.0.0.1` seed is accepted), call `run_scrape(skip_crawl=False, ...)`, and
   diff old vs new by loading `git show <rev>:scrap.py` as a second module. Count server hits per path to see page loads. Used for `known-issues` 3 and 10. This proves

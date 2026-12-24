@@ -35,7 +35,8 @@ source hostname, else `"Unknown"`.
 3. `card_filter` drops records the model tied to a different card. `run_scrape` sets it to the card name automatically when the request has exactly
    one card and no explicit `card_filter` (which is the bnfits payload), so another card's deal is no longer stamped with this card's id. Matching
    (`_card_matches_filter`) compares word sets, ignoring "credit card", "the", "by", "and" and word order; one name's words must all be inside the other's
-   (`Solitaire` ~ `Mashreq Solitaire Credit Card`, `Visa Infinite` ~ `Infinite Visa`; `Emirates NBD Platinum` !~ `Emirates NBD Visa Infinite`). Deals naming
+   (`Solitaire` ~ `Mashreq Solitaire Credit Card`, `Visa Infinite` ~ `Infinite Visa`; `Emirates NBD Platinum` !~ `Emirates NBD Visa Infinite`). "All"/"any" are ignored, so `All ADCB credit cards` covers `ADCB TouchPoints Platinum`
+   (`All ADCB Gold cards` does not). Still dropped: the same label when the request name lacks the bank (`Platinum`), and network-wide ones (`All Visa cards`). Deals naming
    no card are kept and fanned out to the request card. The router also gets the target card and marks other cards' own pages IGNORE (`llm_classify_urls`).
    Multi-card seeds without a filter keep the old behaviour (`known-issues` 2).
 4. `program_name` and `tier` add a loyalty block with a broad definition of "benefit" (experiences, redemptions, tier perks, earn

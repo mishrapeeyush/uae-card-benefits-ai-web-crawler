@@ -116,12 +116,16 @@ non-200s; stop after repeated auth or quota errors.
   re-navigate to `start_url` themselves.
 - Fix: compare `page.url` after each click pass; restrict `aria-expanded` to non-nav containers; renavigate to `start_url` between strategies.
 
-**16. Tests. Reproduced.** See `testing`: T2 fails with `KeyError: 'card_id'`; the file's runner stops there so T3 never runs (T3 passes when run alone);
+**16. Tests. Reproduced.** See `testing`. FIXED (2026-12-24): T2 failed with `KeyError: 'card_id'` (stale stub) and stopped T3 from running. Still open:
 pytest is missing; nothing covers the logic where most of these bugs live.
 
 **17. `output.json` is invalid JSON until the run completes. Reproduced (init state).** `Hydrator.__init__` writes `[` (`:2615`); the closing `]` is written
 only after `run()` finishes (`:2731`). Probe: right after construction the file is `'[\n'` and `json.loads` raises. By code, a crash or cancel mid-run leaves it that
 way, and a `--skip-crawl` rerun truncates the file at construction. Fix: JSONL, or write a temp file and rename on completion.
+
+**26. FIXED (2026-12-24, branch `perf-faster-paging`) "All cards" labels were dropped by the card filter. Reproduced (pure function).** `_card_matches_filter("All ADCB credit cards", "ADCB TouchPoints Platinum")` returned False. Open: still False when the request name lacks the bank, and for network labels (`All Visa cards`). Whether the real model returns such labels is not verified.
+
+**27. FIXED (2026-12-24, branch `perf-faster-paging`) "Next" clicked a page number and skipped pages. Reproduced (adcb.com/offers, Dining).** `[class*='pagination'] [class*='next']` matched `ant-pagination-item-before-jump-next`, so the first click went from page 1 to 3; the numbered sweep recovered page 2 at the cost of re-walking all 77 pages. After the fix pages 1-6 came in order.
 
 ## Low
 

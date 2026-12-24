@@ -520,6 +520,9 @@ def _build_card_context_block(page_card_hints, all_input_cards):
 _CARD_FILLER = {"credit", "card", "cards", "the", "by", "and", "&"}
 
 
+_CARD_ANY = {"all", "any"}
+
+
 def _card_tokens(name):
     return {t for t in re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).split()
             if t not in _CARD_FILLER}
@@ -533,7 +536,10 @@ def _card_matches_filter(card_name, card_filter):
     'Emirates NBD Visa Infinite'."""
     if not card_filter:
         return True
-    a, b = _card_tokens(card_name), _card_tokens(card_filter)
+    words, b = _card_tokens(card_name), _card_tokens(card_filter)
+    a = words - _CARD_ANY
+    if not a and words & _CARD_ANY:      # "All credit cards" covers the requested one
+        return True
     return bool(a) and bool(b) and (a <= b or b <= a)
 
 
@@ -1727,6 +1733,11 @@ async def _click_next_page_arrow(page):
                     aria_disabled = await el.get_attribute("aria-disabled")
                     if _looks_disabled(cls, aria_disabled, disabled):
                         continue
+                    # page numbers and "•••" jumps can carry "next" in a class
+                    # (antd: before-jump-next), and clicking one skips pages
+                    txt = (await el.inner_text()).strip()
+                    if "jump" in cls.lower() or txt.isdigit() or txt in ("...", "…", "•••"):
+                        continue
                     await el.scroll_into_view_if_needed(timeout=500)
                     await el.click(timeout=2000)
                     return True
@@ -1979,7 +1990,7 @@ _PAGER_CONTAINER_JS = r"""
 """
 
 
-async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
+async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn, have=0):
     """
     Fingerprint-driven fallback for SPAs that mark active state via hashed
     utility classes or inline styles instead of .active/.current/[aria-current].
@@ -1988,6 +1999,7 @@ async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
     numeric chips after every click. Each iteration picks the smallest
     not-yet-visited number visible right now and clicks it. This lets us
     advance through pages 4..22 that only appear after clicking forward.
+    `have` is how many pages the caller already captured from this pager.
     """
     list_js = "(() => { const fn = " + _PAGER_CONTAINER_JS + r"""
     ; const containers = fn();
@@ -2039,6 +2051,8 @@ async def _sweep_numbered_pages_fp(page, start_fp, seen_fps, log_fn):
             visible = await page.evaluate(list_js) or []
         except Exception:
             break
+        if iterations == 1 and visible and max(visible) <= have:
+            break                    # every numbered page is captured already
 
         next_n = next(
             (n for n in visible
@@ -2346,7 +2360,8 @@ async def _chip_view(page, gi, li, label, group, start_url, seen_fps, seen_lines
     if len(sub_url) == 1:
         sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
         keep(sub_click[1:])
-        for su, sh in await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log):
+        for su, sh in await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log,
+                                                     have=len(sub_click)):
             if _is_novel(sh, seen_lines):
                 out.append((su, sh))
     return out, "novel"
@@ -2512,7 +2527,8 @@ async def _checkbox_view(page, gi, li, label, group, start_url, seen_fps, seen_l
     if len(sub_url) == 1:
         sub_click = await _paginate_by_click(page, page.url, html, fp, silent_log)
         keep(sub_click[1:])
-        for su, sh in await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log):
+        for su, sh in await _sweep_numbered_pages_fp(page, fp, seen_fps, silent_log,
+                                                     have=len(sub_click)):
             if _is_novel(sh, seen_lines):
                 out.append((su, sh))
     return out, "novel"
