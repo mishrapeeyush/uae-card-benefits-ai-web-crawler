@@ -21,7 +21,7 @@ description: Use when working on api.py: the /scrape and /scrape/jobs routes, Sc
 ## Request (`ScrapeRequest`)
 
 Required: `url`, `card_id`, `bank_id`. Optional: `card_name`, `card_filter`, `query` (default "credit card benefits and offers"), `program_name`,
-`tier`, `scrape_type` ("auto"), `valid_from`, `valid_until` (epoch ms), `max_iterations` (1-10, default 3), `max_pagination`, `fanout_mode`
+`tier`, `scrape_type` ("auto"), `valid_from`, `valid_until` (epoch seconds; ms is converted), `max_iterations` (1-10, default 3), `max_pagination`, `fanout_mode`
 (`all_input` default | `crawl_set`), `headless`, `enrich_serper` (true), `serper_api_key`, `keep_artifacts` (sync only). `headless` and
 `max_pagination` are accepted and have no effect. `card_id` and `bank_id` are stamped on every record; `card_name` is only LLM context and
 fan-out input.

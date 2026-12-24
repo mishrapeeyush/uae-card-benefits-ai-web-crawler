@@ -60,6 +60,7 @@ Run — multi-card single pass (one crawl, fan-out across all cards):
 
 import argparse
 import asyncio
+import calendar
 import contextvars
 import hashlib
 import json
@@ -70,7 +71,7 @@ import tempfile
 import time
 import weakref
 from datetime import datetime, timezone
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
@@ -249,37 +250,98 @@ _DATE_FMTS = (
     "%b %d %Y", "%B %d %Y",        # Dec 31 2026
     "%b %d, %Y", "%B %d, %Y",      # Dec 31, 2026
     "%d-%b-%Y", "%d-%B-%Y",
+    "%d-%b-%y", "%d %b %y", "%d %B %y", "%d.%m.%y", "%m/%d/%y",
 )
+_MONTH_FMTS = ("%B %Y", "%b %Y", "%Y-%m", "%m/%Y")
+_DATE_PREFIX = re.compile(
+    r"^(?:(?:offer |promotion )?(?:valid|expires?|expiry|ends?)\b|until\b|till\b|"
+    r"up ?to\b|end of\b|by\b|on\b|from\b|starting\b|and\b|including\b|the\b|:|-)\s*")
 
 
-def _parse_date_to_ms(s):
+def _parse_date_to_ms(s, end=False):
     """
     Parse an LLM-emitted date string into unix epoch milliseconds (UTC).
-    Returns 0 for empty/unparseable input. Idempotent: if `s` is already
-    an int/float (ms or seconds), returns it as int ms.
+    `end` dates cover the whole day (and the whole month or year when the
+    page only says that much). Returns 0 for empty/unparseable input.
+    Numbers are taken as ms or seconds, except YYYYMMDD.
     """
     if s is None or s == "":
         return 0
-    # Already a number — accept ms (>1e12) as-is, seconds (<1e12) → *1000.
     if isinstance(s, (int, float)):
         n = int(s)
-        if n <= 0:
-            return 0
-        # Heuristic: anything < year 2286 in seconds (~1e10) is seconds.
-        return n if n > 10_000_000_000 else n * 1000
-    s = str(s).strip()
-    if not s:
+        if 19000101 <= n <= 21001231:
+            s = f"{n // 10000}-{n // 100 % 100:02d}-{n % 100:02d}"
+        else:
+            if n <= 0:
+                return 0
+            return n if n > 10_000_000_000 else n * 1000
+    s = str(s).strip().lower()
+    s = re.sub(r"\([^)]*\)|\b(?:mon|tue|tues|wed|wednes|thu|thur|thurs|fri|sat|"
+               r"satur|sun)(?:day)?\b\.?|\binclusive\b|\bat \d{1,2}:\d{2}.*$|,",
+               " ", s)
+    if re.fullmatch(r"\s*(?:19|20)\d{6}\s*", s):
+        s = f"{s.strip()[:4]}-{s.strip()[4:6]}-{s.strip()[6:]}"
+    s = " ".join(s.split())
+    s = re.sub(r"(?<=\d)t\d{2}:\d{2}.*$| \d{1,2}:\d{2}.*$", "", s)
+    year_only = re.fullmatch(r".*end of (\d{4})", s)
+    s = re.sub(r"(\d)(?:st|nd|rd|th)\b", r"\1", s)
+    s = re.sub(r"\bsept\b", "sep", s)
+    s = re.sub(r"\b([a-z]{3,9})\.", r"\1", s)
+    s = s.strip(" .")
+    while True:
+        cut = _DATE_PREFIX.sub("", s)
+        if cut == s:
+            break
+        s = cut
+    s = " ".join(re.sub(r"\bof\b", " ", s).split())
+
+    day = None
+    if year_only:
+        y = int(year_only.group(1))
+        day = datetime(y, 12, 31) if end else datetime(y, 1, 1)
+    for fmt in _DATE_FMTS:
+        if day:
+            break
+        try:
+            day = datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    for fmt in _MONTH_FMTS:
+        if day:
+            break
+        try:
+            day = datetime.strptime(s, fmt)
+            if end:
+                day = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+        except ValueError:
+            pass
+    if not day:
+        span = re.split(r"\s+(?:-|–|—|to)\s+", s)
+        if len(span) == 2 and all(_parse_date_to_ms(x) for x in span):
+            return _parse_date_to_ms(span[1 if end else 0], end)
         return 0
-    # Strip trailing "T00:00:00Z" / time component if any
-    s_short = re.split(r"[T ]", s, maxsplit=1)[0] if re.search(r"[T ]\d{2}:\d{2}", s) else s
-    for cand in (s, s_short):
-        for fmt in _DATE_FMTS:
-            try:
-                dt = datetime.strptime(cand, fmt).replace(tzinfo=timezone.utc)
-                return int(dt.timestamp() * 1000)
-            except ValueError:
-                continue
-    return 0
+    if not 2000 <= day.year <= 2100:
+        return 0
+    if end:
+        day = day.replace(hour=23, minute=59, second=59)
+    return int(day.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+CATEGORIES = ("flights", "hotels", "food", "fuel", "fashion", "others")
+# Only unambiguous synonyms: "shopping", "travel" or "lifestyle" are not.
+_CATEGORY_SYNONYMS = {
+    "flight": "flights", "airline": "flights", "airlines": "flights",
+    "hotel": "hotels", "dining": "food", "restaurant": "food",
+    "restaurants": "food", "grocery": "food", "groceries": "food",
+    "petrol": "fuel", "jewellery": "fashion", "jewelry": "fashion",
+    "apparel": "fashion",
+}
+
+
+def _normalize_category(value):
+    v = str(value or "").strip().lower()
+    v = _CATEGORY_SYNONYMS.get(v, v)
+    return v if v in CATEGORIES else "others"
 
 
 EMPTY_RECORD = {
@@ -325,9 +387,34 @@ Fields:
                   "U by Emaar"). Never return "".
 - benefit_type:   ONE of: discount | cashback | points | miles | lounge_access |
                           complimentary | insurance | fee_waiver | installment | other
-- category:       ONE of: flights | hotels | food | fuel | fashion | others
+- category:       ONE of: flights | hotels | food | fuel | fashion | others.
+                  Judge by what the MERCHANT SELLS, not by how the benefit
+                  is paid out (cashback, points, instalments) and not by a
+                  nearby section label on the page: a hotel is "hotels" and
+                  an optician "fashion" even on an instalment list.
+                    flights: air tickets, airline miles, airport lounges,
+                             flight insurance and baggage
+                    hotels:  stays, room discounts, hotel-booking sites
+                    food:    restaurants (also inside a hotel), cafes, food
+                             delivery, supermarkets
+                    fuel:    petrol stations (not roadside assistance)
+                    fashion: clothing, footwear, bags, luggage, jewellery,
+                             watches, eyewear
+                    others:  everything else: beauty, perfume, spa (also
+                             inside a hotel), salon, electronics, home,
+                             software, cinema, attractions, car rental,
+                             general cashback or points, banking products
+                  Use "others" unless one of the five clearly fits.
 - value:          short punchy line like "25% off" or "0% for 12 months"
-- location:       user-readable ("Dubai", "UAE", or multiple cities)
+- location:       where the customer has to GO, in the page's own words:
+                  venue or branch, mall or building, street or area, city
+                  (e.g. "Zuma, Gate Village 6, DIFC, Dubai"). Give the most
+                  specific place stated; never shorten it to a city or
+                  country when the page says more. When the page names
+                  several venues for one offer (in a list, the title, the
+                  description or the terms and conditions), give every one, separated by "; ". Separate
+                  cities or emirates with ", " instead. "Online" if online only. "" if the
+                  page does not say. Never guess a branch or area.
 - description:    1-2 specific user-facing sentences.
                   BAD:  "Get discount at hotels."
                   GOOD: "Get 25% off at Jumeirah Hotels when booking direct with Visa."
@@ -337,15 +424,16 @@ Fields:
 - image_url:      hero/deal image URL (skip logos)
 - needs_geocoding: true if specific outlet address, false if online/chain-wide
 - is_chain:       true if merchant has many locations
-- benefit_latitude/longitude: 0 unless page specifies coordinates
+- benefit_latitude/longitude: copy them only from the map links or
+                  coordinates given for THIS offer's venue, else 0
 - valid_from:   ISO date string for offer start IF stated on the page
-                (e.g. "2026-01-01"). Accepts "01 Jan 2026", "1/1/26",
-                "Jan 1 2026" — give your best ISO interpretation. Return
-                "" if the page does not state a start date.
+                (e.g. "2026-01-01"). Numeric dates on these pages are
+                day/month/year: "05/06/2026" is 5 June. Return "" if the
+                page does not state a start date.
                 Python will convert this string to a unix epoch ms int.
 - valid_until:  ISO date string for offer end. Same rules. "valid till
-                31 Dec 2026" → "2026-12-31". "offer ends 12/31/26" →
-                "2026-12-31". Return "" for open-ended / perpetual /
+                31 Dec 2026" → "2026-12-31". Month only ("till June
+                2026") → "June 2026". Return "" for open-ended / perpetual /
                 "no end date" offers. NEVER guess if the page doesn't
                 state an end date — leave it "".
 """
@@ -467,8 +555,11 @@ EXTRACTOR_SYSTEM = f"""You extract structured benefit/deal data from a web page.
 {SCHEMA_DESC}
 
 CRITICAL RULES:
-- Return a JSON object: {{"records": [ {{...}}, {{...}}, ... ]}}
-- Extract EVERY distinct deal/benefit/offer visible on the page.
+- First count every offer card or list entry on the page. Return a JSON object:
+  {{"offer_count": <that number>, "records": [ {{...}}, {{...}}, ... ]}}
+- Extract EVERY distinct deal/benefit/offer visible on the page, top to bottom,
+  including repeated merchants and featured sections. Do not summarise, sample
+  or stop early. An empty list is only right when the page shows no offer.
 - If the page has NO deal content, return {{"records": []}}.
 - Only use information actually on the page. Never invent or hallucinate.
 - Leave fields as "" or 0 if not found.
@@ -541,6 +632,43 @@ def _card_matches_filter(card_name, card_filter):
     if not a and words & _CARD_ANY:      # "All credit cards" covers the requested one
         return True
     return bool(a) and bool(b) and (a <= b or b <= a)
+
+
+_OFFER_SIGNS = re.compile(
+    r"\d\s*%|\bAED\s*\d|\bdiscount|\bcashback|\bcomplimentary\b|\bfree\b|"
+    r"buy (?:1|one)", re.I)
+
+
+def _reply_records(reply):
+    """(records, number of offers the model says the page has)."""
+    data = parse_json(reply)
+    records = data.get("records", []) if isinstance(data, dict) else []
+    if not isinstance(records, list):
+        records = []
+    try:
+        claimed = int(data.get("offer_count") or 0)
+    except (AttributeError, TypeError, ValueError):
+        claimed = 0
+    return records, claimed
+
+
+def _add_missed(first, second):
+    """`first` plus what only the second answer has. Two answers word titles
+    differently, so offers are matched on merchant, numbers and place."""
+    def key(r):
+        if not isinstance(r, dict):
+            return None
+        return (_norm_key(r.get("merchant_name")),
+                tuple(sorted(_numbers(r.get("value")))),
+                _norm_key(r.get("location")))
+    seen = Counter(key(r) for r in first)
+    extra = []
+    for r in second:
+        if seen[key(r)]:
+            seen[key(r)] -= 1
+        else:
+            extra.append(r)
+    return list(first) + extra
 
 
 def _extract_once(url, snapshot, query,
@@ -673,6 +801,9 @@ Candidate images:
 Candidate CTA links:
 {json.dumps(snapshot.get('cta_links', [])[:20], ensure_ascii=False)}
 
+Map links and coordinates found on the page:
+{json.dumps(snapshot.get('map_links', []), ensure_ascii=False)}
+
 Intercepted API responses (backend JSON — use these when DOM text is sparse):
 {json.dumps(api_data[:5], ensure_ascii=False)[:6000]}
 
@@ -700,7 +831,7 @@ Return ONLY the JSON object with "records".
             return sorted(page_card_hints)
         return [""]
 
-    def _clean_and_fanout(records, source_url):
+    def _clean_and_fanout(records, source_url, seen):
         cleaned = []
         dropped_by_filter = 0
         for r in records:
@@ -732,8 +863,15 @@ Return ONLY the JSON object with "records".
                 # extracting ISO strings, bad at computing epochs — so we
                 # do the math in Python. Bad / unparseable → 0.
                 rec["valid_from"]  = _parse_date_to_ms(rec.get("valid_from"))
-                rec["valid_until"] = _parse_date_to_ms(rec.get("valid_until"))
-                cleaned.append(rec)
+                rec["valid_until"] = _parse_date_to_ms(rec.get("valid_until"), end=True)
+                if rec["valid_until"] and rec["valid_from"] > rec["valid_until"]:
+                    log_fn(f"  ⚠ start date after end date, both dropped: "
+                           f"{rec.get('title')}")
+                    rec["valid_from"] = rec["valid_until"] = 0
+                rec["category"] = _normalize_category(rec.get("category"))
+                if not _coords_in_source(rec, seen):
+                    rec["benefit_latitude"] = rec["benefit_longitude"] = 0
+                cleaned.extend(_split_venues(rec))
         if card_filter and dropped_by_filter:
             log_fn(f"  ✂ dropped {dropped_by_filter} record(s) not matching '{card_filter}'")
         return cleaned
@@ -746,11 +884,19 @@ Return ONLY the JSON object with "records".
             CONFIG["extractor_max_tokens"],
         )
         get_llm_stats()["extractor_calls"] += 1
-        data = parse_json(resp)
-        records = data.get("records", []) if isinstance(data, dict) else []
-        if not isinstance(records, list):
-            records = []
-        cleaned = _clean_and_fanout(records, url)
+        records, claimed = _reply_records(resp)
+        # The model sometimes answers with part of a page, or nothing at all.
+        if len(records) < claimed or (not records and _OFFER_SIGNS.search(
+                snapshot.get("text", ""))):
+            log_fn(f"  🔁 {len(records)} of {claimed} offers listed, asking again")
+            try:
+                again = llm_call(CONFIG["extractor_model"], EXTRACTOR_SYSTEM,
+                                 prompt, CONFIG["extractor_max_tokens"])
+                get_llm_stats()["extractor_calls"] += 1
+                records = _add_missed(records, _reply_records(again)[0])
+            except Exception as e:
+                log_fn(f"  ⚠ retry failed, keeping the first answer: {e}")
+        cleaned = _clean_and_fanout(records, url, prompt)
 
         if not cleaned and api_data:
             log_fn("  🔁 DOM extraction empty — retrying with API-only prompt")
@@ -775,7 +921,7 @@ Return JSON: {{"records": [ ... ]}}
             get_llm_stats()["extractor_calls"] += 1
             data2 = parse_json(resp2)
             records2 = data2.get("records", []) if isinstance(data2, dict) else []
-            cleaned = _clean_and_fanout(records2, url)
+            cleaned = _clean_and_fanout(records2, url, api_prompt)
 
         # Log a fan-out summary so the user can audit it
         log_fn(f"  ✓ extracted {len(cleaned)} records from {url[:80]}"
@@ -882,15 +1028,159 @@ def same_domain(url, base):
         return False
 
 
+def _split_venues(rec):
+    """One record per named venue, so each gets its own pin. Emirates and
+    "online" are never split, and a chain with no venue named is left alone."""
+    from serper import is_venue
+    parts = [p.strip() for p in str(rec.get("location") or "").split(";")
+             if p.strip()]
+    venues = [p for p in parts if is_venue(p)]
+    if len(parts) < 2 or not venues:
+        return [rec]
+    rest = ", ".join(p for p in parts if p not in venues)
+    # Page coordinates belong to at most one of them.
+    return [{**rec, "location": place, "benefit_latitude": 0,
+             "benefit_longitude": 0}
+            for place in venues + ([rest] if rest else [])]
+
+
+def _coords_in_source(rec, source):
+    """True only when both coordinates literally appear in what the model was
+    given, so an invented position never reaches the output."""
+    try:
+        lat = float(rec.get("benefit_latitude") or 0)
+        lon = float(rec.get("benefit_longitude") or 0)
+    except (TypeError, ValueError):
+        return False
+    # A round number such as 24.0 would match unrelated page text.
+    if not all(len(str(v).partition(".")[2]) >= 3 for v in (lat, lon)):
+        return False
+    a, b = re.escape(str(lat)[:6]), re.escape(str(lon)[:6])
+    if not re.search(f"{a}[\\s\\S]{{0,80}}?{b}|{b}[\\s\\S]{{0,80}}?{a}", source):
+        return False
+    if 51 <= lat <= 56.5 and 22.5 <= lon <= 26.5:     # swapped for the UAE
+        rec["benefit_latitude"], rec["benefit_longitude"] = lon, lat
+    return True
+
+
+def _norm_key(value):
+    text = re.sub(r"[^\w%.]+", " ", str(value or "").lower())
+    words = [w.strip(".") for w in text.split() if w.strip(".")]
+    if words[-1:] == ["uae"] and len(words) > 1:
+        words.pop()
+    return " ".join(words)
+
+
+def _numbers(*texts):
+    joined = " ".join(str(t or "") for t in texts).replace(",", "")
+    return set(re.findall(r"\d+(?:\.\d+)?", joined))
+
+
+_WRITTEN_DATE = re.compile(
+    r"\b(?:\d{1,2}(?:st|nd|rd|th)?\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|"
+    r"nov|dec)[a-z]*\.?\s+(?:\d{1,2}(?:st|nd|rd|th)?,?\s+)?\d{4}\b|"
+    r"\b\d{1,4}[/-]\d{1,2}[/-]\d{2,4}\b", re.I)
+
+
+def _detail_numbers(rec):
+    details = f"{rec.get('description') or ''} {rec.get('terms') or ''}"
+    return _numbers(_WRITTEN_DATE.sub(" ", details))
+
+
+# ---- Second duplicate pass: the same offer worded differently ------------
+
+_DEDUP_SYSTEM = (
+    "You are given numbered card offers from ONE merchant at ONE place with the "
+    "same discount and dates. Group the ones that are the SAME offer worded "
+    "differently. Offers for different products, services, outlets, card "
+    "types, days or conditions are different. When unsure, do not group. "
+    'Return ONLY JSON: {"groups": [[1, 3]]} or {"groups": []}.')
+
+
+def _dedup_key(rec):
+    """Records may only be compared when all of this agrees."""
+    merchant = rec.get("merchant") or rec.get("merchant_name")
+    return (rec.get("card_id") or _norm_key(rec.get("card_name")),
+            _norm_key(merchant), _norm_key(rec.get("location")),
+            tuple(sorted(_numbers(rec.get("value"), rec.get("title")))),
+            str(rec.get("benefit_type") or ""),
+            rec.get("valid_from") or 0, rec.get("valid_until") or 0)
+
+
+_TIERS = re.compile(r"\b(classic|silver|gold|platinum|titanium|signature|infinite|"
+                    r"world elite|solitaire|ultima)\b", re.I)
+
+
+def _conditions_agree(a, b):
+    """One wording may leave numbers or tiers out, but must not state
+    different ones."""
+    for x, y in ((_detail_numbers(a), _detail_numbers(b)),
+                 tuple({t.lower() for t in _TIERS.findall(str(r.get("title") or ""))}
+                       for r in (a, b))):
+        if not (x <= y or y <= x):
+            return False
+    return True
+
+
+def _merge_into(keep, other):
+    for field, value in other.items():
+        if value and not keep.get(field):
+            keep[field] = value
+    for field in ("description", "terms"):
+        if len(str(other.get(field) or "")) > len(str(keep.get(field) or "")):
+            keep[field] = other[field]
+
+
+async def merge_reworded_duplicates(records, log_fn):
+    """Ask the model about records that agree on every hard fact. Any failure
+    or doubt keeps them all."""
+    groups = defaultdict(list)
+    for rec in records:
+        groups[_dedup_key(rec)].append(rec)
+    dropped = set()
+
+    async def judge(group):
+        offers = [{"n": i + 1, **{k: r.get(k) for k in ("title", "description", "terms")}}
+                  for i, r in enumerate(group)]
+        try:
+            resp = await asyncio.to_thread(
+                llm_call, CONFIG["router_model"], _DEDUP_SYSTEM,
+                json.dumps(offers, ensure_ascii=False), 2000)
+            same_sets = parse_json(resp).get("groups") or []
+            for numbers in same_sets:
+                chosen = [group[n - 1] for n in dict.fromkeys(numbers)
+                          if isinstance(n, int) and 0 < n <= len(group)]
+                chosen = [r for r in chosen if id(r) not in dropped]
+                if len(chosen) < 2:
+                    continue
+                keep = max(chosen, key=lambda r: len(str(r.get("description") or ""))
+                           + len(str(r.get("terms") or "")))
+                for other in chosen:
+                    if other is not keep and _conditions_agree(keep, other):
+                        _merge_into(keep, other)
+                        dropped.add(id(other))
+        except Exception as e:
+            log_fn(f"  ⚠ duplicate check failed, kept all {len(group)}: {e}")
+
+    await asyncio.gather(*(judge(g[i:i + 30]) for g in groups.values()
+                           for i in range(0, len(g), 30) if len(g[i:i + 30]) > 1))
+    if dropped:
+        log_fn(f"  🧹 merged {len(dropped)} reworded duplicate(s)")
+    return [r for r in records if id(r) not in dropped]
+
+
 def record_hash(rec):
-    key = "|".join([
-        (rec.get("card_name") or "").strip().lower(),
-        (rec.get("merchant_name") or "").strip().lower(),
-        (rec.get("title") or "").strip().lower(),
-        (rec.get("value") or "").strip().lower(),
-        str(rec.get("location") or "").strip().lower(),
-        str(rec.get("valid_until") or ""),
-    ])
+    # The numbers keep apart offers that differ only in their conditions
+    # (90 vs 365 days) without depending on the model's wording.
+    # Dates and the headline's own numbers are already in the key or vary
+    # with wording.
+    numbers = sorted(_detail_numbers(rec) - _numbers(rec.get("title"), rec.get("value")))
+    key = "|".join([_norm_key(rec.get(k)) for k in
+                    ("card_name", "merchant_name", "title", "value",
+                     "location", "benefit_type")]
+                   + [str(rec.get("valid_from") or ""),
+                      str(rec.get("valid_until") or ""),
+                      " ".join(numbers)])
     return hashlib.md5(key.encode("utf-8")).hexdigest()
 
 
@@ -2769,8 +3059,59 @@ def extract_links_with_context(soup, base_url):
     return items
 
 
+_MAP_URL = re.compile(
+    r"google\.[a-z.]+/maps|maps\.google\.|maps\.app\.goo\.gl|goo\.gl/maps|"
+    r"waze\.com|maps\.apple\.com", re.I)
+
+
+def _text_around(tag):
+    """Text of the nearest ancestor that says more than the link itself."""
+    own = clean_text(tag.get_text(" "))
+    node = tag.parent
+    while node is not None and node.name not in ("body", "[document]", "html"):
+        text = clean_text(node.get_text(" "))
+        if len(text) > len(own) + 3:
+            return text[:160]
+        node = node.parent
+    return own[:160]
+
+
+def _json_ld_places(node, found):
+    if isinstance(node, dict):
+        if isinstance(node.get("geo"), dict):
+            found.append({k: node[k] for k in ("name", "address", "geo") if k in node})
+        for child in node.values():
+            _json_ld_places(child, found)
+    elif isinstance(node, list):
+        for child in node:
+            _json_ld_places(child, found)
+
+
+def _find_map_links(soup):
+    """Map links, map embeds, data-lat attributes and JSON-LD geo, each with
+    the text around it: the only exact source of an outlet's position."""
+    found = []
+    for tag in soup.find_all(["a", "iframe"]):
+        link = tag.get("href") or tag.get("src") or tag.get("data-src") or ""
+        if _MAP_URL.search(link):
+            found.append({"map": link[:400], "near": _text_around(tag)})
+    for tag in soup.find_all(True):
+        lat = tag.get("data-lat") or tag.get("data-latitude")
+        lon = (tag.get("data-lng") or tag.get("data-lon") or tag.get("data-long")
+               or tag.get("data-longitude"))
+        if lat and lon:
+            found.append({"lat": lat, "lon": lon, "near": _text_around(tag)})
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            _json_ld_places(json.loads(tag.get_text()), found)
+        except ValueError:
+            pass
+    return found[:100]
+
+
 def build_page_snapshot(soup, url):
     title = clean_text(soup.title.get_text()) if soup.title else ""
+    map_links = _find_map_links(soup)
     for tag in soup(["script", "style", "noscript", "nav"]):
         tag.decompose()
     # Offer cards use <header>/<footer> for their title and validity, so only
@@ -2788,7 +3129,9 @@ def build_page_snapshot(soup, url):
 
     # The whole body: offers sit outside <main>, in <aside>, or one per <article>.
     body = soup.body or soup
-    text = clean_text(body.get_text(separator=" "))
+    # One line per block keeps neighbouring offer cards apart for the model.
+    lines = (clean_text(x) for x in body.get_text(separator="\n").split("\n"))
+    text = "\n".join(x for x in lines if x)
 
     images = []
     BAD = {"logo", "icon", "sprite", "pixel", "track", "blank", "spacer"}
@@ -2824,6 +3167,7 @@ def build_page_snapshot(soup, url):
         "headings": headings,
         "images": images,
         "cta_links": cta,
+        "map_links": map_links,
     }
 
 
@@ -3061,8 +3405,11 @@ class Hydrator:
                     if h in self.seen_hashes:
                         continue
                     self.seen_hashes.add(h)
-                    out_rec = (_hydrate_one(rec, **self.hydration_opts)
-                               if self.hydration_opts else rec)
+                    out_rec = rec
+                    if self.hydration_opts:
+                        out_rec = _hydrate_one(rec, **self.hydration_opts)
+                        # read by Stage 3, removed before the job returns
+                        out_rec["_is_chain"] = bool(rec.get("is_chain"))
                     if not self._first:
                         f.write(",\n")
                     json.dump(out_rec, f, ensure_ascii=False, indent=2)
@@ -3306,6 +3653,11 @@ async def run_scrape(*, seeds, query, output_dir=None,
         # ---- Load results ----
         out_file = output_dir / CONFIG["output_file"]
         records = json.loads(out_file.read_text()) if out_file.exists() else []
+        before = len(records)
+        records = await merge_reworded_duplicates(records, log)
+        if len(records) < before:
+            out_file.write_text(json.dumps(records, indent=2, ensure_ascii=False),
+                                encoding="utf-8")
 
         # ---- STAGE 3: image check + Serper geo, run in parallel ----
         # They touch different fields (merchant_image_url/image_ok vs
@@ -3321,11 +3673,16 @@ async def run_scrape(*, seeds, query, output_dir=None,
                 api_key = (serper_api_key or _serper.get_api_key())
                 if api_key:
                     log(f"\n{'=' * 60}\nSTAGE 3: IMAGE CHECK + SERPER GEO\n{'=' * 60}")
+                    def verify(system, user):
+                        return parse_json(llm_call(
+                            CONFIG["extractor_model"], system, user, 4000))
                     stage3.append(_serper.enrich_records(
-                        records, api_key=api_key, log_fn=log))
+                        records, api_key=api_key, log_fn=log, verify_fn=verify))
                 else:
                     log("  ⏭ Serper enrichment skipped (SERPER_API_KEY not set)")
             await asyncio.gather(*stage3)
+            for record in records:
+                record.pop("_is_chain", None)
             # Persist back so the on-disk file matches what the API returns.
             out_file.write_text(
                 json.dumps(records, indent=2, ensure_ascii=False),
@@ -3395,12 +3752,18 @@ def _derive_merchant(r):
     return "Unknown"
 
 
+def _to_seconds(value):
+    value = int(value or 0)
+    return value // 1000 if value > 100_000_000_000 else value
+
+
 def _hydrate_one(r, *, card_id, bank_id, scrape_type, valid_from, valid_until, now_ms):
     """Map ONE raw extractor record to the Benefits Go-struct shape.
 
-    valid_from / valid_until are unix epoch milliseconds. Priority:
-      1. Per-record value parsed from the page (already ms by the time we
-         reach hydration — _clean_and_fanout normalized it).
+    valid_from / valid_until come out in unix epoch SECONDS, which the
+    consumer stores and compares; created_at / updated_at stay ms. Priority:
+      1. Per-record value parsed from the page (ms by the time we reach
+         hydration — _clean_and_fanout normalized it).
       2. Request-level fallback passed by the caller.
       3. 0 when both are missing.
     """
@@ -3423,8 +3786,8 @@ def _hydrate_one(r, *, card_id, bank_id, scrape_type, valid_from, valid_until, n
         "scrape_type":        scrape_type,
         "benefit_latitude":   float(r.get("benefit_latitude") or 0),
         "benefit_longitude":  float(r.get("benefit_longitude") or 0),
-        "valid_from":         page_from  or int(valid_from  or 0),
-        "valid_until":        page_until or int(valid_until or 0),
+        "valid_from":         _to_seconds(page_from  or valid_from),
+        "valid_until":        _to_seconds(page_until or valid_until),
         "created_at":         int(now_ms),
         "updated_at":         int(now_ms),
     }
@@ -3439,7 +3802,7 @@ def hydrate_to_benefits(records, *, card_id, bank_id,
     used as JSON keys). Drops the extra crawler fields (card_name,
     needs_geocoding, is_chain) that have no Benefits column.
 
-    timestamps are int64 epoch milliseconds. now_ms defaults to current
+    valid_from / valid_until are int64 epoch seconds; now_ms defaults to current
     wall-clock for created_at / updated_at.
     """
     if now_ms is None:

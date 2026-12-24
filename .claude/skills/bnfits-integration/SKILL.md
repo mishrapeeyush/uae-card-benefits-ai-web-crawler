@@ -23,6 +23,15 @@ from its code (HEAD `39d634e`), not run in production. Re-check before relying o
 5. `finalizeBatch` -> `ReplaceBenefitsForCard` (`logic/benefits/delete.go`): **DeleteMany by card_id then InsertMany**, new `_id`s every scrape. Then
    `RefineBenefitsForCard` (`dedup.go`): UAE scope filter, dedup (deterministic + LLM), sanitize, categories, `refineBenefitImages`.
 
+## How it can undo our field quality (by code, 2026-12-24, not run)
+- Units: the app stores and compares seconds. FIXED in the crawler (2026-12-24): `_hydrate_one` emits `valid_from`/`valid_until` in seconds.
+- Production snapshot (read-only, 2026-12-24): 42,479 benefits, 116 cards; `valid_until` all seconds or 0; `created_at` mixed ms/seconds;
+  `others` 59%; locations: 47% region only, 29% online/worldwide, 23% venue or area; app dedup leaves few exact repeats (114 rows).
+- Category: `bestCategory` (`dedup_helpers.go`) re-guesses every `others` by substring ("spa" in "Workspace", "miles" in "Smiles"); aliases map
+  `shopping` to food, `travel` to flights, `lifestyle` to fashion.
+- Dedup: merges same merchant+title across branches, merges on a shared image, keeps the first row's coordinates with the longer location text,
+  and resets `valid_until` to 0 if either row has none.
+
 ## Image handling there (`logic/benefits/image_*.go`)
 - Refine order for a missing image: Serper image candidates (LLM-planned queries) -> Clearbit brand logo -> Wikipedia thumbnail -> Google favicon. It never
   generates an image.

@@ -58,7 +58,7 @@ deleted, or write only if the dir still exists.
 uses of `headless` and `max_pagination_pages` read `CONFIG`); the former `pass` stubs for `max_pagination` in `api.py` and `scrap.py` were removed 2026-12-23. A stubbed run received `headless=True`. Do not fix by
 mutating global `CONFIG` per job.
 
-**7. FIXED (2026-12-24) for location and end date (now in the key); offers differing only in terms still merge. Dedup collapses distinct offers. Reproduced.** `record_hash` (`:745`) is card|merchant|title|value. Same merchant, title and value with different
+**7. FIXED (2026-12-24, branch `scraper-field-quality`): the key now has the numbers from description and terms, both dates and `benefit_type`. Offers differing only in wording still merge; reworded duplicates are still kept.** Original: FIXED (2026-12-24) for location and end date (now in the key); offers differing only in terms still merge. Dedup collapses distinct offers. Reproduced.** `record_hash` (`:745`) is card|merchant|title|value. Same merchant, title and value with different
 location and terms (Dubai Mon-Thu vs Abu Dhabi Fri-Sun) produced an identical hash, so the second is dropped. Fix: include location and a
 terms/description digest.
 
@@ -98,7 +98,7 @@ on every page, including detail pages (seen as `/o/N?page=2` hits).
 `dropbox.com`, `wix.com` and `premedium.com` returned blocked (via the entries `x.com` and `medium.com`). Fix: drop the bare `endswith(bad)` clause and keep
 `host == bad or host.endswith("." + bad)`.
 
-**13. Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:54-73`) uses substring in either direction: merchant `Emirates`
+**13. FIXED (2026-12-24, branch `scraper-field-quality`): exact host label match.** Original: Serper self-referential skip too loose. Reproduced.** `_is_self_referential` (`serper.py:54-73`) uses substring in either direction: merchant `Emirates`
 on `emiratesnbd.com`, `Noon` on `noonbank.com` and `Etihad` on `etihadcard.com` returned True (skipped, so no geo or image). Fix: require normalized
 equality or a whole-word match.
 
@@ -128,6 +128,15 @@ way, and a `--skip-crawl` rerun truncates the file at construction. Fix: JSONL, 
 **27. FIXED (2026-12-24, branch `perf-faster-paging`) "Next" clicked a page number and skipped pages. Reproduced (adcb.com/offers, Dining).** `[class*='pagination'] [class*='next']` matched `ant-pagination-item-before-jump-next`, so the first click went from page 1 to 3; the numbered sweep recovered page 2 at the cost of re-walking all 77 pages. After the fix pages 1-6 came in order.
 
 **28. FIXED (2026-12-24, branch `perf-generic-speedup`) Offers never reached the LLM on some layouts. Reproduced (pure function).** `build_page_snapshot` took the first `<article>` when there was no `<main>`, and removed every `header`/`footer`/`aside`: synthetic pages lost 2 of 3 or 3 of 3 offers. First pages of six bank seeds (DIB timed out) had no missing offer lines with either version.
+
+**29. FIXED (2026-12-24, branch `scraper-field-quality`) Wrong pins, generic location, wrong category, unparsed dates. Reproduced (pure functions,
+stubbed LLM/Places, replay of old Places candidates).** First Places hit was taken unchecked; the prompt asked for "Dubai"/"UAE"; category had no
+definitions; "31st December 2026" parsed to 0. Open: live-model accuracy not verified; `api_data` cut to 6,000 chars may lose coordinates; chains
+with no branch named get no pin; consumer-side problems in `bnfits-integration`.
+
+**30. FIXED (2026-12-24, branch `scraper-field-quality`) Offers missed or a page returned empty, at random. Reproduced (real model, saved
+pages).** See `extraction-card-attribution`. Still not guaranteed: one run in ten found 10 of 12. Router and other model calls are just as
+variable and were not measured.
 
 ## Low
 

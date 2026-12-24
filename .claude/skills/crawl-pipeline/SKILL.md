@@ -34,9 +34,17 @@ jobs in one process get separate files, logs and stats. Shared across jobs: the 
   enumeration. Then one `extract_with_llm` call per page snapshot (see `extraction-card-attribution`), concurrent behind `_extract_sem`.
   JSON API responses intercepted while the page loads (URL contains a deal/offer/promo-style keyword, max 20) are shared by every
   snapshot of that URL.
-- `append_records` dedups on `record_hash` (md5 of card|merchant|title|value|location|valid_until, lowercased), maps with `_hydrate_one` when
+- `append_records` dedups on `record_hash` (md5 of card|merchant|title|value|location|benefit_type, ignoring case, punctuation and a trailing "UAE", plus both dates and the numbers in description and terms), maps with `_hydrate_one` when
   `hydration_opts` is set, and streams into `output.json` as a hand-written array: `[` in `Hydrator.__init__`, `]` after `run()`.
   The constructor truncates the file, so a `--skip-crawl` rerun overwrites the previous output.
+
+## Reworded duplicates (between Stage 2 and 3)
+
+`merge_reworded_duplicates` groups records that agree on card, merchant, location, the numbers in title and value, benefit type and dates, and asks
+`router_model` which in a group are the same offer (`_DEDUP_SYSTEM`). A merge also needs one record's condition numbers to be a subset of the
+other's. Any LLM error keeps everything. Its calls are not in `router_calls` (tokens are counted). Titles naming different tiers never merge. Real model on the old audit's pairs: 30 of 30
+sampled merges read as the same perk (90 of 360 gated pairs merged). On the old
+audit's labelled pairs only 114 of 506 "duplicates" pass the gate (old records have generic locations and no value field).
 
 ## Stage 3: image check + Serper geo (parallel)
 

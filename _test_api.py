@@ -73,8 +73,8 @@ def test_hydrate_to_benefits():
         "scrape_type":        "auto",
         "benefit_latitude":   25.0,
         "benefit_longitude":  55.0,
-        "valid_from":         1700_000_000_000,
-        "valid_until":        1799_999_999_999,
+        "valid_from":         1700_000_000,
+        "valid_until":        1799_999_999,
         "created_at":         1750_000_000_000,
         "updated_at":         1750_000_000_000,
     }
@@ -148,8 +148,8 @@ def test_api_contract(monkeypatch):
     for b in body["benefits"]:
         assert b["card_id"] == "card-1"
         assert b["bank_id"] == "bank-1"
-        assert b["valid_from"] == 1700_000_000_000
-        assert b["valid_until"] == 1799_999_999_999
+        assert b["valid_from"] == 1700_000_000
+        assert b["valid_until"] == 1799_999_999
         assert "merchant" in b and "merchant_name" not in b
         assert "benefits_url" in b
         assert b["scrape_type"] == "auto"

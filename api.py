@@ -81,8 +81,8 @@ class ScrapeRequest(BaseModel):
 
     # Optional — Benefits metadata
     scrape_type: str = Field("auto", description="Stamped on every output record.")
-    valid_from:  int = Field(0, description="Epoch ms; stamped on every output record.")
-    valid_until: int = Field(0, description="Epoch ms; stamped on every output record.")
+    valid_from:  int = Field(0, description="Epoch seconds (ms accepted); used when the page states no date.")
+    valid_until: int = Field(0, description="Epoch seconds (ms accepted); used when the page states no date.")
 
     # Optional — crawl tuning
     max_iterations: int = Field(3, ge=1, le=10, description="BFS iterations cap.")
