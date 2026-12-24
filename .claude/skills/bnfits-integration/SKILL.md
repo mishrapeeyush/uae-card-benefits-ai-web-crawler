@@ -31,11 +31,15 @@ from its code (HEAD `39d634e`), not run in production. Re-check before relying o
   `shopping` to food, `travel` to flights, `lifestyle` to fashion.
 - Dedup, `main`: merges same merchant+title across branches, merges on a shared image, keeps the longer location text even when it is the broad one,
   and resets `valid_until` to 0 if either row has none (the last one is unchanged on the branch).
-- Dedup, branch `keep-branch-offers` (2026-12-24, probed, check its merge state): `differentBranches` keeps records apart at every merge point
+- Dedup, merged to `main` 2026-12-24 (`8e012d0`, deployed to production): `differentBranches` keeps records apart at every merge point
   (exact passes, both similarity predicates, LLM clusters) when both name a place and the names differ, the emirates differ or the pins are over 1 km
   apart; broad ("UAE", "Online") rows still merge into a venue; image-URL merging and the cross-row image strip/share steps are removed. Rows
   already merged in the database only come back with a re-scrape. `scripts/fetch_card_benefits.go` there has its own copy of the old rules
   (no branch check, still merges on a shared image), and a configured `dedupBenefitsClusterPrompt` replaces the default prompt, leaving only the code guard. The same refine runs after the worker combines card, loyalty and network results.
+- LLM dedup on one dev card (2026-12-24, in memory, nothing written; test key): 524 rows after the rules -> 486. About a third of the remaining
+  same-merchant same-location pairs (30 sampled) were reworded duplicates, the rest different perks; a shared photo was mostly on different perks.
+  The dev `config.json` xAI key was rejected, so refine skips LLM merging there (it only logs); production key not verified. The card's stored rows
+  also held other cards' perks.
 
 ## Image handling there (`logic/benefits/image_*.go`)
 - Refine order for a missing image: Serper image candidates (LLM-planned queries) -> Clearbit brand logo -> Wikipedia thumbnail -> Google favicon. It never
@@ -62,3 +66,6 @@ from its code (HEAD `39d634e`), not run in production. Re-check before relying o
 Generation stays out of this crawler. The crawler returns the original-site image only if it opens and is not black (`image-check`) and leaves it empty
 otherwise; bnfits fills empties via its rehydrate path. Open gaps on the bnfits side (by code, not runtime-verified): refine's image chain and same-host
 rule ignore `image_ok`; `ReplaceBenefitsForCard` wipes generated images on every rescrape (keyed by `_id`); nothing schedules rehydrate.
+- A new crawler fix does not clean stored card rows by itself (read at bnfits `8e012d0`): a card URL scraped within `BenefitURLStaleDays` (120) is not
+  re-scraped, `fillSubJobFromDB` reuses `card_benefits` rows with that `benefit_url`. A fresh non-empty scrape replaces only rows under the same
+  URL. The app sends one `card_name` per job and no `card_filter`, so the crawler defaults the filter to that card.
