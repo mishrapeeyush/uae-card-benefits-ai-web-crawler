@@ -99,7 +99,7 @@ def test_hydrate_to_benefits():
 async def _fake_run_scrape(*, seeds, query, output_dir, **kwargs):
     """Stub: pretend we scraped, return a couple of records and stats."""
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    return (
+    records, stats = (
         [
             {"card_name": "Solitaire", "title": "Offer A",
              "merchant_name": "Carluccio's", "value": "25% off",
@@ -118,6 +118,7 @@ async def _fake_run_scrape(*, seeds, query, output_dir, **kwargs):
          "output_dir": output_dir,
          "cost_estimate_usd": {"low": 0.0, "high": 0.0}},
     )
+    return scrap.hydrate_to_benefits(records, **kwargs["hydration_opts"]), stats
 
 
 def test_api_contract(monkeypatch):

@@ -14,7 +14,7 @@ Runs on every page in both Stage 1 and Stage 2 and returns a list of `(url, html
    was clicked.
 2. `_paginate_by_url`: increments a page-like query param (`PAGE_PARAM_KEYS`: page, p, pg, pageNo, pageNum, page_number, currentPage;
    `start`/`offset`/`from` were removed, `known-issues` 9) or a `/page/N` path segment, by 1. Stops on HTTP >= 400, duplicate fingerprint or `max_pagination_pages`.
-3. If still one page: `_paginate_by_click` (rel=next link, next-arrow selectors, then numbered "current+1" using an active marker).
+3. If still one page: `_paginate_by_click` (rel=next link, next-arrow selectors, then numbered "current+1" using an active marker). The next-arrow match skips page numbers and "•••"/`jump` items (antd's `before-jump-next` class matched `[class*='next']`, `known-issues` 27). Inside filter views the numbered sweep is skipped when the pages captured already reach the pager's highest number (`have`).
 4. If still one page: `_sweep_numbered_pages_fp` (elided pagers such as `1 2 3 … 23` with no active marker; re-discovers visible numbers
    after each click).
 5. If still one page and no load-more was clicked: guess `?page=2` (`_first_url_with_page_param`).

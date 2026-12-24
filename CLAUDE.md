@@ -33,7 +33,7 @@ never been committed. Pass keys to containers with `env_file`/`--env-file`.
 - A new runtime module must be added to the `COPY` line of the `Dockerfile`.
 - Match the neighbours: before writing a function, open a sibling and copy its shape (logging through `log()`, error handling, naming).
 - Comments: only a short "why" the code and names cannot show; remove what your change made dead.
-- Run `python _test_api.py` before finishing (it currently fails at T2, a known issue; do not make it worse).
+- Run `python _test_api.py` before finishing; all of T1-T3 pass.
 
 ## Skills (`.claude/skills/`)
 
